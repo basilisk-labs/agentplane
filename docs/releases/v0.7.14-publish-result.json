@@ -1,0 +1,275 @@
+{
+  "schemaVersion": 1,
+  "success": true,
+  "reasonCode": "publish_succeeded",
+  "message": "Publish result recorded for v0.7.14 (0.7.14) at 2708dcd3c730438eed97122bd93b90b6823cffc2.",
+  "nextAction": "Use this artifact as the canonical post-publish outcome for the release SHA.",
+  "sha": "2708dcd3c730438eed97122bd93b90b6823cffc2",
+  "version": "0.7.14",
+  "tag": "v0.7.14",
+  "releaseReady": {
+    "runId": "52245173576"
+  },
+  "distribution": {
+    "requested": true,
+    "loaded": true,
+    "path": "/home/runner/work/agentplane/agentplane/.agentplane/.release/publish/distribution/release-distribution.json",
+    "reason": "loaded",
+    "manifest": {
+      "schemaVersion": 1,
+      "manifestKind": "release_distribution",
+      "version": "0.7.14",
+      "tag": "v0.7.14",
+      "sha": "2708dcd3c730438eed97122bd93b90b6823cffc2",
+      "releaseAssets": [
+        {
+          "name": "agentplane-upgrade.tar.gz",
+          "kind": "upgrade_bundle",
+          "sha256": "45273a997e3a6fdd1189b60b0933178834d2f62d62320bcadf82d110c9782e37",
+          "url": "https://github.com/basilisk-labs/agentplane/releases/download/v0.7.14/agentplane-upgrade.tar.gz"
+        },
+        {
+          "name": "install.sh",
+          "kind": "installer",
+          "sha256": "978d50d99e3cac6ae6e49a8e78ffc388f677a59382fb45ea75f4863dcc8270c6",
+          "url": "https://github.com/basilisk-labs/agentplane/releases/download/v0.7.14/install.sh"
+        },
+        {
+          "name": "install.ps1",
+          "kind": "installer",
+          "sha256": "bdaaa7e20698a3ce2b4e5d1dd093cc0daa7688f1c6fbb05a0d05a4c5be50a5cb",
+          "url": "https://github.com/basilisk-labs/agentplane/releases/download/v0.7.14/install.ps1"
+        },
+        {
+          "name": "agentplane-bun-v0.7.14-darwin-arm64.tar.gz",
+          "kind": "bun_executable",
+          "sha256": "d80446fff5d8aaf1243c7cb6d62778c3f7a09190ba6afa2b631f2bf24012a3bd",
+          "url": "https://github.com/basilisk-labs/agentplane/releases/download/v0.7.14/agentplane-bun-v0.7.14-darwin-arm64.tar.gz"
+        },
+        {
+          "name": "agentplane-bun-v0.7.14-darwin-x64.tar.gz",
+          "kind": "bun_executable",
+          "sha256": "16289dcb7793aa59384e97ccf5c446d75e1f651c422466d82d6262b733582c9b",
+          "url": "https://github.com/basilisk-labs/agentplane/releases/download/v0.7.14/agentplane-bun-v0.7.14-darwin-x64.tar.gz"
+        },
+        {
+          "name": "agentplane-bun-v0.7.14-linux-x64.tar.gz",
+          "kind": "bun_executable",
+          "sha256": "fdf58d41ca6681d3824b50978fab6e2c98104c29659d339d163f413c57d31c1f",
+          "url": "https://github.com/basilisk-labs/agentplane/releases/download/v0.7.14/agentplane-bun-v0.7.14-linux-x64.tar.gz"
+        },
+        {
+          "name": "agentplane-bun-v0.7.14-linux-arm64.tar.gz",
+          "kind": "bun_executable",
+          "sha256": "28fa1e126afc9cdf997d1b4c087ecf840760880f1d9c82fa58d3b9e7eacb9e6e",
+          "url": "https://github.com/basilisk-labs/agentplane/releases/download/v0.7.14/agentplane-bun-v0.7.14-linux-arm64.tar.gz"
+        },
+        {
+          "name": "agentplane-bun-v0.7.14-win32-x64.zip",
+          "kind": "bun_executable",
+          "sha256": "cc765a26d7d104b89457fa23a7d6840a6b327d4e2d8c9c0af94af424c0af9a29",
+          "url": "https://github.com/basilisk-labs/agentplane/releases/download/v0.7.14/agentplane-bun-v0.7.14-win32-x64.zip"
+        },
+        {
+          "name": "SHA256SUMS",
+          "kind": "checksum_manifest",
+          "sha256": "f9af3197012f20123c409b5b96778aea2c176477d314c02901cb66a290bfc41b",
+          "url": "https://github.com/basilisk-labs/agentplane/releases/download/v0.7.14/SHA256SUMS"
+        },
+        {
+          "name": "bun-assets.json",
+          "kind": "bun_manifest",
+          "sha256": "f02e12edb09b87a9f9d5d4dd26f39ca00b928d664001b80622759474bc1c0982",
+          "url": "https://github.com/basilisk-labs/agentplane/releases/download/v0.7.14/bun-assets.json"
+        }
+      ],
+      "channels": {
+        "npm": {
+          "status": "pending",
+          "required": true
+        },
+        "githubRelease": {
+          "status": "pending",
+          "required": true
+        },
+        "ghcr": {
+          "status": "pending",
+          "required": true
+        },
+        "homebrewTap": {
+          "status": "skipped_missing_credentials",
+          "requiredSecret": "HOMEBREW_TAP_TOKEN",
+          "recovery": "Add HOMEBREW_TAP_TOKEN and rerun only this credentials-gated distribution module for the same release manifest."
+        },
+        "scoopBucket": {
+          "status": "skipped_missing_credentials",
+          "requiredSecret": "SCOOP_BUCKET_TOKEN",
+          "recovery": "Add SCOOP_BUCKET_TOKEN and rerun only this credentials-gated distribution module for the same release manifest."
+        },
+        "setupAgentplane": {
+          "status": "skipped_missing_credentials",
+          "requiredSecret": "SETUP_AGENTPLANE_TOKEN",
+          "recovery": "Add SETUP_AGENTPLANE_TOKEN and rerun only this credentials-gated distribution module for the same release manifest."
+        }
+      }
+    }
+  },
+  "external": {
+    "requested": true,
+    "modules": [
+      {
+        "requested": true,
+        "loaded": true,
+        "path": "/home/runner/work/agentplane/agentplane/.agentplane/.release/publish/homebrew/homebrew-publish-result.json",
+        "name": "homebrew",
+        "repository": "basilisk-labs/homebrew-tap",
+        "status": "published",
+        "reasonCode": null,
+        "prUrl": "https://github.com/basilisk-labs/homebrew-tap/pull/58",
+        "branch": "agentplane/v0.7.14",
+        "metadata": {
+          "attempted": true,
+          "updated": ["topics", "repository"],
+          "warnings": [],
+          "ok": true
+        },
+        "mergeAttempts": [
+          {
+            "mode": "merge",
+            "status": "success"
+          }
+        ],
+        "verification": {
+          "ok": true,
+          "branch": "main",
+          "sha": "23e7ba3e5729caabfa26a6a2cc160c2d23768f69",
+          "mismatches": []
+        },
+        "setupTag": null,
+        "nextAction": "External distribution published through https://github.com/basilisk-labs/homebrew-tap/pull/58."
+      },
+      {
+        "requested": true,
+        "loaded": true,
+        "path": "/home/runner/work/agentplane/agentplane/.agentplane/.release/publish/scoop/scoop-publish-result.json",
+        "name": "scoop",
+        "repository": "basilisk-labs/scoop-bucket",
+        "status": "published",
+        "reasonCode": null,
+        "prUrl": "https://github.com/basilisk-labs/scoop-bucket/pull/56",
+        "branch": "agentplane/v0.7.14",
+        "metadata": {
+          "attempted": true,
+          "updated": ["topics", "repository"],
+          "warnings": [],
+          "ok": true
+        },
+        "mergeAttempts": [
+          {
+            "mode": "merge",
+            "status": "success"
+          }
+        ],
+        "verification": {
+          "ok": true,
+          "branch": "main",
+          "sha": "857d2b812280ac65691d00e19e2a2bc266f190f6",
+          "mismatches": []
+        },
+        "setupTag": null,
+        "nextAction": "External distribution published through https://github.com/basilisk-labs/scoop-bucket/pull/56."
+      },
+      {
+        "requested": true,
+        "loaded": true,
+        "path": "/home/runner/work/agentplane/agentplane/.agentplane/.release/publish/setup-agentplane/setup-agentplane-publish-result.json",
+        "name": "setup-agentplane",
+        "repository": "basilisk-labs/setup-agentplane",
+        "status": "published",
+        "reasonCode": null,
+        "prUrl": "https://github.com/basilisk-labs/setup-agentplane/pull/56",
+        "branch": "agentplane/v0.7.14",
+        "metadata": {
+          "attempted": true,
+          "updated": ["topics", "repository"],
+          "warnings": [],
+          "ok": true
+        },
+        "mergeAttempts": [
+          {
+            "mode": "merge",
+            "status": "success"
+          }
+        ],
+        "verification": {
+          "ok": true,
+          "branch": "main",
+          "sha": "96aa70be368bd440b1c325f4c20eaad6fc24c61d",
+          "mismatches": []
+        },
+        "setupTag": {
+          "status": "published",
+          "tag": "v0.7.14",
+          "sha": "96aa70be368bd440b1c325f4c20eaad6fc24c61d"
+        },
+        "nextAction": "External distribution published through https://github.com/basilisk-labs/setup-agentplane/pull/56."
+      }
+    ]
+  },
+  "packages": {
+    "core": {
+      "alreadyPublished": true,
+      "stepOutcome": "skipped",
+      "published": true,
+      "source": "preexisting"
+    },
+    "recipes": {
+      "alreadyPublished": true,
+      "stepOutcome": "skipped",
+      "published": true,
+      "source": "preexisting"
+    },
+    "cli": {
+      "alreadyPublished": true,
+      "stepOutcome": "skipped",
+      "published": true,
+      "source": "preexisting"
+    }
+  },
+  "channels": {
+    "stable": {
+      "promoted": true,
+      "reasonCode": "candidate_matches_stable_channel"
+    },
+    "npm": {
+      "tag": "latest"
+    }
+  },
+  "checks": {
+    "npmSmoke": {
+      "passed": true,
+      "outcome": "success"
+    },
+    "ghcr": {
+      "published": true,
+      "outcome": "success"
+    },
+    "tag": {
+      "ensured": true,
+      "outcome": "success",
+      "existed": false
+    },
+    "githubRelease": {
+      "created": true,
+      "outcome": "success"
+    }
+  },
+  "failures": [],
+  "job": {
+    "status": "success",
+    "workflow": "Publish release",
+    "runId": "52247737362",
+    "runAttempt": "3",
+    "eventName": "workflow_dispatch"
+  }
+}
