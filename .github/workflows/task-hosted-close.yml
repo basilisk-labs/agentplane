@@ -1,9 +1,9 @@
 name: Task Hosted Close
 
 on:
-  pull_request_target:
-    types:
-      - closed
+  workflow_run:
+    workflows: ["Core CI", "Task Merge Signal"]
+    types: [completed]
 
 permissions:
   contents: write
@@ -11,14 +11,24 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.id }}
   cancel-in-progress: false
 
 jobs:
   hosted-close:
-    if: github.event.pull_request.merged == true && github.event.pull_request.base.repo.full_name == github.repository
+    if: >-
+      github.ref_protected && github.ref == 'refs/heads/main' &&
+      github.event.repository.default_branch == 'main' &&
+      ((github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+        github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main') ||
+       (github.event.workflow_run.path == '.github/workflows/task-merge-signal.yml' &&
+        github.event.workflow_run.event == 'pull_request' &&
+        startsWith(github.event.workflow_run.display_title, 'merged '))) &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     env:
+      AGENTPLANE_DEV_AUTO_BOOTSTRAP: "0"
       GH_TOKEN: ${{ github.token }}
       GIT_AUTHOR_NAME: DEUS
       GIT_AUTHOR_EMAIL: deus@agentplane.org
@@ -27,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
       - uses: oven-sh/setup-bun@v2
         with:
@@ -35,18 +45,19 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
-      - run: bun install --frozen-lockfile --ignore-scripts
-      - name: Build packages (dist + manifests)
-        run: |
-          bun run --filter=@agentplaneorg/core build
-          bun run --filter=agentplane build
-          bun run --filter=@agentplane/testkit build
       - name: Prepare hosted closure metadata
         id: prepare
         run: |
           set -euo pipefail
           mkdir -p .agentplane/tmp
-          node scripts/prepare-hosted-task-closure.mjs --event-json "$GITHUB_EVENT_PATH" > .agentplane/tmp/hosted-task-close.json
+          node --input-type=module <<'EOF'
+          import { readFileSync, writeFileSync } from "node:fs";
+          import { resolveHostedRun } from "./scripts/lib/hosted-close-run.mjs";
+          const run = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+          const event = resolveHostedRun(process.env.GITHUB_REPOSITORY, run);
+          writeFileSync(process.env.RUNNER_TEMP + "/hosted-merge.json", JSON.stringify(event ?? {}));
+          EOF
+          node scripts/prepare-hosted-task-closure.mjs --event-json "$RUNNER_TEMP/hosted-merge.json" > .agentplane/tmp/hosted-task-close.json
           node <<'EOF'
           const fs = require("node:fs");
           const payload = JSON.parse(fs.readFileSync(".agentplane/tmp/hosted-task-close.json", "utf8"));
@@ -71,26 +82,32 @@ jobs:
           }
           fs.appendFileSync(out, `${lines.join("\n")}\n`);
           EOF
+      - if: steps.prepare.outputs.actionable == 'true'
+        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Build packages (dist + manifests)
+        if: steps.prepare.outputs.actionable == 'true'
+        run: |
+          bun run --filter=@agentplaneorg/core build
+          bun run --filter=agentplane build
+          bun run --filter=@agentplane/testkit build
       - name: Checkout merged target as data
         if: steps.prepare.outputs.actionable == 'true'
         uses: actions/checkout@v7
         with:
-          ref: ${{ steps.prepare.outputs.base_ref }}
+          ref: refs/heads/${{ steps.prepare.outputs.base_ref }}
           path: .agentplane/tmp/hosted-target
           fetch-depth: 0
       - name: Authenticate merged target checkout
         if: steps.prepare.outputs.actionable == 'true'
         working-directory: .agentplane/tmp/hosted-target
         env:
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
-          BASE_REPOSITORY: ${{ github.event.pull_request.base.repo.full_name }}
+          BASE_REF: ${{ steps.prepare.outputs.base_ref }}
+          MERGE_SHA: ${{ steps.prepare.outputs.merge_sha }}
         run: |
           set -euo pipefail
-          test "$BASE_REPOSITORY" = "$GITHUB_REPOSITORY"
-          test -n "$BASE_REF"
+          test "$(git symbolic-ref HEAD)" = "refs/heads/$BASE_REF"
           git check-ref-format "refs/heads/$BASE_REF"
-          [[ "$MERGE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
           git merge-base --is-ancestor "$MERGE_SHA" HEAD
           mkdir -p .agentplane/tmp
       - name: Skip non-task PRs
@@ -100,33 +117,32 @@ jobs:
       - name: Check for existing hosted closure PR
         if: steps.prepare.outputs.actionable == 'true'
         id: existing
+        env:
+          BASE_REF: ${{ steps.prepare.outputs.base_ref }}
         working-directory: .agentplane/tmp/hosted-target
         run: |
           set -euo pipefail
-          pr_url="$(gh pr list \
-            --state open \
-            --head "${{ steps.prepare.outputs.closure_branch }}" \
-            --base "${{ steps.prepare.outputs.base_ref }}" \
-            --json url \
-            --jq '.[0].url // ""')"
-          echo "pr_url=${pr_url}" >> "$GITHUB_OUTPUT"
-          if git ls-remote --exit-code --heads origin "${{ steps.prepare.outputs.closure_branch }}" >/dev/null 2>&1; then
-            echo "branch_exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "branch_exists=false" >> "$GITHUB_OUTPUT"
+          branch="${{ steps.prepare.outputs.closure_branch }}"
+          count="$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=all -f head="$GITHUB_REPOSITORY_OWNER:$branch" -f base="$BASE_REF" --jq 'length')"
+          [[ "$count" =~ ^[0-9]+$ ]] || exit 1
+          if [ "$count" != 0 ]; then
+            echo "Closure PR already recorded; no automatic replay."
+            exit 0
           fi
+          # Never attest or resume an orphan branch without a trusted local commit.
+          remote="$(git ls-remote --heads origin "refs/heads/$branch")"
+          test -z "$remote" || { echo "::error::Existing closure branch needs review"; exit 1; }
+          echo "fresh=true" >> "$GITHUB_OUTPUT"
       - name: Apply hosted task closure on a local base checkout
-        if: |
-          steps.prepare.outputs.actionable == 'true' &&
-          steps.existing.outputs.pr_url == '' &&
-          steps.existing.outputs.branch_exists != 'true'
+        if: steps.existing.outputs.fresh == 'true'
         id: close
         working-directory: .agentplane/tmp/hosted-target
         run: |
           set -euo pipefail
           before="$(git rev-parse HEAD)"
           AGENTPLANE_USE_GLOBAL_IN_FRAMEWORK=1 node "$GITHUB_WORKSPACE/packages/agentplane/dist/cli.js" task hosted-close \
-            --event-json "$GITHUB_EVENT_PATH" \
+            --event-json "$RUNNER_TEMP/hosted-merge.json" \
             --quiet
           after="$(git rev-parse HEAD)"
           if [ "$before" = "$after" ]; then
@@ -141,12 +157,12 @@ jobs:
         working-directory: .agentplane/tmp/hosted-target
         run: |
           set -euo pipefail
-          git switch -c "${{ steps.prepare.outputs.closure_branch }}"
-          git push --set-upstream origin "${{ steps.prepare.outputs.closure_branch }}"
-      - name: Open or recover hosted closure PR
-        if: |
-          steps.prepare.outputs.actionable == 'true' &&
-          steps.existing.outputs.pr_url == ''
+          branch="${{ steps.prepare.outputs.closure_branch }}"
+          git switch -c "$branch"
+          # Empty expected value means create only. Never replace a concurrent ref.
+          git push --force-with-lease="refs/heads/$branch:" origin "HEAD:refs/heads/$branch"
+      - name: Open hosted closure PR
+        if: steps.close.outputs.created_commit == 'true'
         id: create-pr
         env:
           PR_TITLE: ${{ steps.prepare.outputs.pr_title }}
@@ -155,26 +171,24 @@ jobs:
         working-directory: .agentplane/tmp/hosted-target
         run: |
           set -euo pipefail
-          if [ "${{ steps.existing.outputs.branch_exists }}" = "true" ] || [ "${{ steps.close.outputs.created_commit }}" = "true" ]; then
-            printf '%s\n' "$PR_BODY" > .agentplane/tmp/hosted-task-close-pr.md
-            set +e
-            pr_url="$(gh pr create \
-              --base "${{ steps.prepare.outputs.base_ref }}" \
-              --head "${{ steps.prepare.outputs.closure_branch }}" \
-              --title "$PR_TITLE" \
-              --body-file .agentplane/tmp/hosted-task-close-pr.md 2>.agentplane/tmp/hosted-task-close-pr.err)"
-            status=$?
-            set -e
-            if [ "$status" -eq 0 ]; then
-              echo "pr_url=$pr_url" >> "$GITHUB_OUTPUT"
-            elif grep -qi "not permitted to create or approve pull requests" .agentplane/tmp/hosted-task-close-pr.err; then
-              echo "manual_pr_required=true" >> "$GITHUB_OUTPUT"
-              echo "manual_pr_url=$MANUAL_PR_URL" >> "$GITHUB_OUTPUT"
-              echo "::warning::Hosted closure branch was pushed, but organization policy blocks GitHub Actions from creating the follow-up PR. Open it manually: $MANUAL_PR_URL"
-            else
-              cat .agentplane/tmp/hosted-task-close-pr.err >&2
-              exit "$status"
-            fi
+          printf '%s\n' "$PR_BODY" > .agentplane/tmp/hosted-task-close-pr.md
+          set +e
+          pr_url="$(gh pr create \
+            --base "${{ steps.prepare.outputs.base_ref }}" \
+            --head "${{ steps.prepare.outputs.closure_branch }}" \
+            --title "$PR_TITLE" \
+            --body-file .agentplane/tmp/hosted-task-close-pr.md 2>.agentplane/tmp/hosted-task-close-pr.err)"
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "pr_url=$pr_url" >> "$GITHUB_OUTPUT"
+          elif grep -qi "not permitted to create or approve pull requests" .agentplane/tmp/hosted-task-close-pr.err; then
+            echo "manual_pr_required=true" >> "$GITHUB_OUTPUT"
+            echo "manual_pr_url=$MANUAL_PR_URL" >> "$GITHUB_OUTPUT"
+            echo "::warning::Hosted closure branch was pushed, but organization policy blocks GitHub Actions from creating the follow-up PR. Open it manually: $MANUAL_PR_URL"
+          else
+            cat .agentplane/tmp/hosted-task-close-pr.err >&2
+            exit "$status"
           fi
       - name: Report manual hosted closure handoff
         if: steps.create-pr.outputs.manual_pr_required == 'true'
@@ -207,23 +221,21 @@ jobs:
             echo "- Closure branch: ${{ steps.prepare.outputs.closure_branch }}"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Record hosted closure PR verification
-        if: |
-          steps.prepare.outputs.actionable == 'true' &&
-          (steps.existing.outputs.pr_url != '' || steps.create-pr.outputs.pr_url != '')
+        if: steps.create-pr.outputs.pr_url != ''
+        env:
+          PR_URL: ${{ steps.create-pr.outputs.pr_url }}
+          EXPECTED_SHA: ${{ steps.close.outputs.closure_sha }}
         working-directory: .agentplane/tmp/hosted-target
         run: |
           set -euo pipefail
-          pr_url="${{ steps.existing.outputs.pr_url }}"
-          if [ -z "$pr_url" ]; then
-            pr_url="${{ steps.create-pr.outputs.pr_url }}"
-          fi
+          pr_url="$PR_URL"
           closure_sha="$(git ls-remote origin "${{ steps.prepare.outputs.closure_branch }}" | awk '{print $1}')"
           if [ -z "$closure_sha" ]; then
             echo "::error::Unable to resolve hosted closure branch SHA for ${{ steps.prepare.outputs.closure_branch }}"
             exit 1
           fi
           pr_head_sha="$(gh pr view "$pr_url" --json headRefOid --jq .headRefOid)"
-          if [ "$closure_sha" != "$pr_head_sha" ]; then
+          if [ "$closure_sha" != "$pr_head_sha" ] || [ "$closure_sha" != "$EXPECTED_SHA" ]; then
             echo "::error::Hosted closure branch SHA does not match PR head SHA."
             echo "branch=$closure_sha"
             echo "pr=$pr_head_sha"
@@ -240,18 +252,12 @@ jobs:
             -f "output[title]=Hosted closure PR verification" \
             -f "output[summary]=Deterministic hosted task closure branch verified for task ${{ steps.prepare.outputs.task_id }} from source PR #${{ steps.prepare.outputs.pr_number }}."
       - name: Enable auto-merge for hosted closure PR
-        if: |
-          steps.prepare.outputs.actionable == 'true' &&
-          (steps.existing.outputs.pr_url != '' || steps.create-pr.outputs.pr_url != '')
+        if: steps.create-pr.outputs.pr_url != ''
+        env:
+          PR_URL: ${{ steps.create-pr.outputs.pr_url }}
+          EXPECTED_SHA: ${{ steps.close.outputs.closure_sha }}
         working-directory: .agentplane/tmp/hosted-target
         run: |
           set -euo pipefail
-          pr_url="${{ steps.existing.outputs.pr_url }}"
-          if [ -z "$pr_url" ]; then
-            pr_url="${{ steps.create-pr.outputs.pr_url }}"
-          fi
-          if gh pr merge --rebase --delete-branch "$pr_url"; then
-            echo "Hosted closure PR merged immediately: $pr_url"
-          elif ! gh pr merge --auto --rebase --delete-branch "$pr_url"; then
-            echo "::warning::Hosted closure PR created but neither direct merge nor auto-merge could be enabled; inspect $pr_url manually."
-          fi
+          pr_url="$PR_URL"
+          gh pr merge --auto --rebase --delete-branch --match-head-commit "$EXPECTED_SHA" "$pr_url"
