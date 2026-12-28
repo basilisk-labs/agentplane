@@ -284,14 +284,37 @@ export function initializeAgentPlane(cliPath, fixtureRoot, forceGlobal) {
   return readFileSync(bootstrapPath, "utf8");
 }
 
-function preparePreviousRuntime(runtime, cacheRoot) {
+// Both stopped M01 pilots pin the v1 lock. A new campaign ID or path can reuse its bytes.
+const M01_PILOT_LOCK_SHA256 =
+  "sha256:9159b59e440ead03038286d70f31955f1fe36920d2c1c95e17612236ea1bb20b";
+
+const M01_PILOT_CANONICAL_SHA256 =
+  "sha256:e498654244cb697fefb8f8b6b627f21476fcb68bb6e78f01310df72a17297a9d";
+
+export function assertM01InstallLock(campaignId, bytes, expectedDigest) {
+  if (sha256(bytes) !== expectedDigest) {
+    throw new Error("Staged package-lock.json does not match its pinned digest.");
+  }
+  if (
+    campaignId === "M01-0.7.9-token-pilot-v1" ||
+    campaignId === "M01-0.7.9-token-pilot-v2" ||
+    expectedDigest === M01_PILOT_LOCK_SHA256 ||
+    sha256(stableJson(JSON.parse(bytes.toString("utf8")))) === M01_PILOT_CANONICAL_SHA256
+  ) {
+    throw new Error("The stopped M01 pilots and their lock are offline evidence only.");
+  }
+}
+
+function preparePreviousRuntime(runtime, cacheRoot, campaignId) {
   const packageJson = verifiedRuntimeFile(runtime.package_json, "previous package.json");
   const packageLock = verifiedRuntimeFile(runtime.package_lock, "previous package-lock.json");
   const packageArchive = verifiedRuntimeFile(runtime.package_archive, "previous package archive");
   const installRoot = mkdtempSync(path.join(cacheRoot, "previous-"));
   cpSync(packageJson, path.join(installRoot, "package.json"));
-  cpSync(packageLock, path.join(installRoot, "package-lock.json"));
+  const installedLock = path.join(installRoot, "package-lock.json");
+  cpSync(packageLock, installedLock);
   cpSync(packageArchive, path.join(installRoot, "agentplane.tgz"));
+  assertM01InstallLock(campaignId, readFileSync(installedLock), runtime.package_lock.sha256);
   run("npm", ["ci", "--ignore-scripts", "--no-audit", "--no-fund"], {
     cwd: installRoot,
     timeout: 180_000,
@@ -307,7 +330,7 @@ function preparePreviousRuntime(runtime, cacheRoot) {
   return { cliPath, installRoot };
 }
 
-export function resolveM01Products(manifest, cacheRoot) {
+function resolveM01Products(manifest, cacheRoot) {
   const resolved = {};
   let previousInstallRoot = null;
   for (const [arm, product] of Object.entries(manifest.products)) {
@@ -335,7 +358,7 @@ export function resolveM01Products(manifest, cacheRoot) {
     if (arm !== "previous_release" || artifact.runtime.type !== "npm_package") {
       throw new Error("Previous arm must pin an npm package closure.");
     }
-    const installed = preparePreviousRuntime(artifact.runtime, cacheRoot);
+    const installed = preparePreviousRuntime(artifact.runtime, cacheRoot, manifest.campaign_id);
     previousInstallRoot = installed.installRoot;
     resolved[arm] = { cliPath: installed.cliPath, forceGlobal: true };
   }
@@ -559,6 +582,7 @@ const noop = () => {};
 
 export async function runM01LiveCampaign(manifestValue, options) {
   const manifest = validatePairedCampaignManifest(manifestValue);
+  validateM01Authority(manifest, options.authorityPath);
   const runtimeRoot = mkdtempSync(path.join(path.dirname(options.outputPath), ".m01-runtime-"));
   let cleanup = noop;
   try {
