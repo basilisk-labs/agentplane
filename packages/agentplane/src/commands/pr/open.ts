@@ -93,6 +93,7 @@ export async function cmdPrOpen(opts: {
       branch: opts.branch,
       includeTaskIds: opts.includeTaskIds,
       remoteMode: "sync-only",
+      requirePublicationRemote: !opts.syncOnly,
       workflowMode,
       base: taskCommand.execution.base_ref,
     });

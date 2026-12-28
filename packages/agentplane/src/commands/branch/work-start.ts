@@ -1,6 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 
+import { findFrameworkCheckout } from "../../../bin/runtime-context.js";
 import { mapBackendError } from "../../cli/error-map.js";
 import { fileExists } from "../../cli/fs-utils.js";
 import { createCliEmitter } from "../../cli/output.js";
@@ -316,7 +317,11 @@ export async function cmdWorkStart(opts: {
         repoRoot: resolved.gitRoot,
         worktreePath,
       });
-      if (await hasManagedHookFiles(worktreePath, resolved.gitRoot)) {
+      // The framework also uses the shim as its repo-local CLI, even without hooks.
+      if (
+        findFrameworkCheckout(worktreePath)?.repoRoot === path.resolve(worktreePath) ||
+        (await hasManagedHookFiles(worktreePath, resolved.gitRoot))
+      ) {
         await materializeHookShimForWorktree(worktreePath);
       }
     } else {

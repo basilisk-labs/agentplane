@@ -207,6 +207,7 @@ export async function syncPrArtifacts(opts: {
   branch?: string;
   includeTaskIds?: string[];
   remoteMode?: PrRemoteMode;
+  requirePublicationRemote?: boolean;
   beforeWrite?: PrPublicationCheck;
   workflowMode?: "direct" | "branch_pr";
   base?: string;
@@ -378,6 +379,7 @@ export async function syncPrArtifacts(opts: {
         const { meta, openOutcome } = await runPrOpenSync(common, {
           author: opts.author,
           remoteMode,
+          requirePublicationRemote: opts.requirePublicationRemote,
           beforeWrite: opts.beforeWrite,
         });
         emitTraceEvent({

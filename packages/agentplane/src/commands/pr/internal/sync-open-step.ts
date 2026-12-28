@@ -39,6 +39,7 @@ export async function runPrOpenSync(
   opts: {
     author?: string;
     remoteMode: PrRemoteMode;
+    requirePublicationRemote?: boolean;
     beforeWrite?: PrPublicationCheck;
   },
 ): Promise<{
@@ -56,6 +57,7 @@ export async function runPrOpenSync(
       })
     : "";
   let identity: GitHostIdentity | null = null;
+  let remoteFailure: string | undefined;
   let identityFailure: string | null = null;
   try {
     identity = await resolveChangeRequestIdentity({
@@ -65,6 +67,12 @@ export async function runPrOpenSync(
     });
   } catch (error) {
     if (common.existingMeta?.provider) throw error;
+    if (
+      opts.requirePublicationRemote &&
+      error instanceof CliError &&
+      error.context?.reason_code === "git_host_remote_ambiguous"
+    )
+      remoteFailure = error.message;
     identityFailure = error instanceof Error ? error.message : String(error);
   }
   const providerBase =
@@ -180,6 +188,13 @@ export async function runPrOpenSync(
       message: formatChangeRequestLink(observedChangeRequest, "linked to"),
       artifactState: "open",
     };
+  } else if (remoteFailure) {
+    // Persist the failed hosted preflight before returning the Git error.
+    nextMeta = withPrArtifactLifecycleState(
+      nextMeta,
+      { kind: "remote_failed", reason: remoteFailure },
+      common.now,
+    );
   } else if (opts.remoteMode === "sync-only") {
     openOutcome = linkedExistingOutcome ?? {
       action: "sync-only",
@@ -288,5 +303,12 @@ export async function runPrOpenSync(
   await writeTextIfChanged(common.reviewPath, nextReview);
   await writeTextIfChanged(common.githubTitlePath, `${githubTitle}\n`);
   await writeTextIfChanged(common.githubBodyPath, nextGithubBody);
+  if (remoteFailure) {
+    throw new CliError({
+      exitCode: exitCodeForError("E_GIT"),
+      code: "E_GIT",
+      message: `PR publication left uncommitted task artifacts: ${remoteFailure}`,
+    });
+  }
   return { meta: nextMeta, openOutcome };
 }
