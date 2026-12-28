@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, symlink, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -32,6 +32,117 @@ function step(job: WorkflowJob, name: string) {
 }
 
 describe("publish workflow contract", () => {
+  it.skipIf(process.platform === "win32")(
+    "checks inventory before publish and runs trusted smoke in the historical release directory",
+    async () => {
+      const {
+        jobs: { publish },
+      } = parseYaml(await readFile(PUBLISH_WORKFLOW_PATH, "utf8")) as PublishWorkflow;
+      const guard = step(publish, "Confirm npm publication state")!;
+      expect(guard).not.toHaveProperty("if");
+      const writes = publish.steps.filter((entry) =>
+        entry.run?.includes("npm publish --provenance"),
+      );
+      expect(writes).toHaveLength(3);
+      for (const [index, write] of writes.entries()) {
+        expect(publish.steps.indexOf(write)).toBeGreaterThan(publish.steps.indexOf(guard));
+        expect(write).toHaveProperty(
+          "if",
+          "needs.detect.outputs." + ["core", "recipes", "cli"][index] + "_published == 'false'",
+        );
+      }
+      const root = await mkdtemp(path.join(tmpdir(), "release-inventory-"));
+      const names = ["@agentplaneorg/core", "@agentplaneorg/recipes", "agentplane"];
+      try {
+        await mkdir(path.join(root, ".agentplane/.release"), { recursive: true });
+        await symlink(process.cwd(), path.join(root, ".agentplane/.release/runtime"), "dir");
+        for (const name of names) {
+          const dir = path.join(root, "packages", path.basename(name));
+          await mkdir(dir, { recursive: true });
+          await writeFile(
+            path.join(dir, "package.json"),
+            JSON.stringify({ name, version: "1.2.3" }),
+          );
+        }
+        const npm = path.join(root, "npm");
+        await writeFile(
+          npm,
+          `#!/bin/sh
+[ "$1" = view ] || exit 99
+if [ "$3" = version ]; then
+  echo "$2" >> specs
+  echo 1.2.3
+  exit 0
+fi
+versions='"1.2.2"'
+case "$CASE" in
+  E401|E404|ENETUNREACH) echo "$CASE" >&2; exit 1 ;;
+  invalid) echo broken; exit 0 ;;
+  empty) exit 0 ;;
+  wrong) echo '{"name":"wrong","versions":["1.2.2"],"dist-tags":{"latest":"1.2.2"}}'; exit 0 ;;
+  inconsistent) versions='"1.2.1"' ;;
+  present) versions='"1.2.2","1.2.3"' ;;
+  partial) if [ "$2" = agentplane ]; then versions='"1.2.2","1.2.3"'; fi ;;
+esac
+printf '{"name":"%s","versions":[%s],"dist-tags":{"latest":"1.2.2"}}' "$2" "$versions"
+`,
+        );
+        await chmod(npm, 0o755);
+        const env = { ...process.env, PATH: root + ":" + process.env.PATH, VERSION: "1.2.3" };
+        const missing = "false false false";
+        const run = (scenario: string, detected = missing, tag = "false") =>
+          execFileSync("bash", ["-c", guard.run!], {
+            cwd: root,
+            env: { ...env, CASE: scenario, DETECTED: detected, TAG_EXISTS: tag },
+            stdio: "pipe",
+          });
+        run("missing");
+        run("present", "true true true", "true");
+        run("partial", "false false true");
+        expect(() => run("missing", missing, "true")).toThrow();
+        expect(() => run("present")).toThrow();
+        expect(() => run("missing", "true true true")).toThrow();
+        for (const scenario of [
+          "E401",
+          "E404",
+          "ENETUNREACH",
+          "invalid",
+          "empty",
+          "wrong",
+          "inconsistent",
+        ]) {
+          expect(() => run(scenario)).toThrow();
+        }
+        for (const source of ["npm:agentplane", "github-release:v1.2.3"]) {
+          await writeFile(
+            path.join(root, "plan.json"),
+            JSON.stringify({ observations: [{ source, version: "1.2.3" }] }),
+          );
+          expect(() =>
+            execFileSync(
+              process.execPath,
+              [
+                ".agentplane/.release/runtime/scripts/release/npm-publication-state.mjs",
+                "1.2.3",
+                "plan.json",
+              ],
+              { cwd: root, env, stdio: "pipe" },
+            ),
+          ).toThrow(/Missing previously observed release/u);
+        }
+        const smoke = step(publish, "Post-publish npm smoke")!.run!.split("\n")[0]!;
+        expect(smoke).toBe(
+          "node .agentplane/.release/runtime/scripts/release/check-published-packages.mjs",
+        );
+        execFileSync("bash", ["-c", smoke], { cwd: root, env, stdio: "pipe" });
+        const specs = await readFile(path.join(root, "specs"), "utf8");
+        expect(specs.trim().split("\n")).toEqual(names.map((name) => name + "@1.2.3"));
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
   it.each(["missing", "tracked", "untracked", "unrelated"])(
     "stages only approved release follow-up paths (%s)",
     async (scenario) => {
@@ -176,6 +287,18 @@ describe("publish workflow contract", () => {
       ".agentplane/.release/runtime/scripts/generate-release-distribution.mjs",
     );
     expect(step(publish, "Generate release distribution assets")).toBeUndefined();
+    const registry = step(publish, "Post-publish npm smoke");
+    expect(registry?.run).toContain(
+      "node .agentplane/.release/runtime/scripts/release/check-published-packages.mjs",
+    );
+    expect(registry?.run).toContain("generate-release-distribution.mjs --verify-published");
+    expect(registry).not.toHaveProperty("if");
+    expect(publish.steps.indexOf(registry!)).toBeGreaterThan(
+      publish.steps.indexOf(step(publish, "Publish agentplane")!),
+    );
+    expect(publish.steps.indexOf(registry!)).toBeLessThan(
+      publish.steps.indexOf(step(publish, "Publish GHCR image")!),
+    );
     const smoke = step(distribution, "Verify signed macOS release assets")?.run;
     expect(smoke).toContain("for arch in arm64 x64");
     expect(smoke).toContain("codesign --verify --strict");
@@ -333,16 +456,14 @@ describe("publish workflow contract", () => {
         .replaceAll("${{ steps.source.outputs.sha }}", "a".repeat(40))
         .replaceAll("${{ github.event_name }}", event);
       const stubs = String.raw`
-        node() { printf '%s\n' "$RELEASE_TEST_VERSION"; }
-        git() { printf '%s\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; }
-        npm() {
-          case "$2" in
-            @agentplaneorg/core@*) test "$RELEASE_TEST_CORE" = true ;;
-            @agentplaneorg/recipes@*) test "$RELEASE_TEST_RECIPES" = true ;;
-            agentplane@*) test "$RELEASE_TEST_CLI" = true ;;
-            *) return 99 ;;
-          esac
+        node() {
+          if [[ "$1" == *npm-publication-state.mjs ]]; then
+            echo "$RELEASE_TEST_CORE $RELEASE_TEST_RECIPES $RELEASE_TEST_CLI"
+          else
+            echo "$RELEASE_TEST_VERSION"
+          fi
         }
+        git() { echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; }
       `;
       const root = await mkdtemp(path.join(tmpdir(), "agentplane-publish-detect-"));
       const outputPath = path.join(root, "github-output");
@@ -376,6 +497,36 @@ describe("publish workflow contract", () => {
       }
     },
   );
+
+  it("prepares evidence with the workflow runtime in the release cwd before checking branches", async () => {
+    const workflow = parseYaml(await readFile(PUBLISH_WORKFLOW_PATH, "utf8")) as PublishWorkflow;
+    const { publish } = workflow.jobs;
+    const runtime = step(publish, "Checkout current setup publication runtime")!;
+    const prepare = step(publish, "Prepare release task evidence")!;
+    const check = step(publish, "Check for existing release evidence PR")!;
+    const apply = step(publish, "Apply release task evidence on a follow-up branch")!;
+    expect(runtime).toMatchObject({
+      id: "publication_runtime",
+      with: {
+        ref: "${{ github.workflow_sha }}",
+        path: ".agentplane/.release/runtime",
+        "persist-credentials": false,
+      },
+    });
+    expect(prepare).toHaveProperty(
+      "if",
+      "always() && steps.publication_runtime.outcome == 'success'",
+    );
+    expect(prepare).not.toHaveProperty("working-directory");
+    expect(prepare.run).toContain(
+      "if ! (cd .agentplane/.release/runtime && bun install --frozen-lockfile --ignore-scripts --filter=@agentplaneorg/core) ||\n  ! bun --no-install .agentplane/.release/runtime/scripts/release-task-evidence.mjs prepare",
+    );
+    expect(prepare.run).not.toContain("bun scripts/release-task-evidence.mjs prepare");
+    expect(publish.steps.indexOf(runtime)).toBeLessThan(publish.steps.indexOf(prepare));
+    expect(publish.steps.indexOf(prepare)).toBeLessThan(publish.steps.indexOf(check));
+    expect(check).toHaveProperty("if", "steps.release_evidence.outputs.actionable == 'true'");
+    expect(apply.run).toMatch(/git switch -C[\s\S]+bun scripts\/release-task-evidence\.mjs apply/u);
+  });
 
   it("names the primary workflow as a full release publisher", async () => {
     const workflow = await readFile(PUBLISH_WORKFLOW_PATH, "utf8");
@@ -533,7 +684,6 @@ describe("publish workflow contract", () => {
     expect(workflow).toContain(
       "::warning::release task evidence prepare failed; publish-result remains the authoritative publication outcome",
     );
-    expect(workflow).toContain("bun scripts/release-task-evidence.mjs prepare");
     expect(workflow).toContain(".agentplane/.release/publish/release-task-evidence.json");
     expect(workflow).toContain("Check for existing release evidence PR");
     expect(workflow).toContain("Apply release task evidence on a follow-up branch");
@@ -673,10 +823,7 @@ describe("publish workflow contract", () => {
       detectIndex,
     );
     const notesIndex = workflow.indexOf('NOTES="docs/releases/${TAG}.md"', detectIndex);
-    const npmLookupIndex = workflow.indexOf(
-      'npm view "@agentplaneorg/core@${VERSION}"',
-      detectIndex,
-    );
+    const npmLookupIndex = workflow.indexOf('npm-publication-state.mjs "$VERSION"', detectIndex);
 
     expect(channelIndex).toBeGreaterThanOrEqual(0);
     expect(channelIndex).toBeLessThan(sourceIndex);
@@ -743,8 +890,13 @@ describe("publish workflow contract", () => {
     expect(workflow).toContain("ref: ${{ github.event.inputs.sha }}");
     expect(workflow).toContain("name: Checkout current workflow runtime");
     expect(workflow).toContain("path: .agentplane/.release/runtime");
-    expect(workflow).toContain("node scripts/generate-release-distribution.mjs");
-    expect(workflow).toContain("name: Download release-owned distribution manifest");
+    expect(workflow).toContain(
+      "node .agentplane/.release/runtime/scripts/generate-release-distribution.mjs --verify-published",
+    );
+    expect(workflow).toContain("ref: ${{ github.workflow_sha }}");
+    expect(workflow).toMatch(
+      /Download release-owned distribution manifest[\s\S]*?release manifest sha mismatch[\s\S]*?--verify-published\s+- name: Render module artifacts/u,
+    );
     expect(workflow).toContain('gh release download "$RELEASE_TAG"');
     expect(workflow).toContain("--pattern release-distribution.json");
     expect(workflow).toContain("release manifest sha mismatch");

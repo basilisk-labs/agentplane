@@ -14,7 +14,7 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
-async function npmFixture(successAttempt: number) {
+async function npmFixture(successAttempt: number, message = "package is being processed") {
   const root = await mkdtemp(path.join(tmpdir(), "agentplane-published-smoke-"));
   roots.push(root);
   const counter = path.join(root, "attempts");
@@ -28,7 +28,7 @@ async function npmFixture(successAttempt: number) {
       "attempt=$((attempt + 1))",
       'printf "%s" "$attempt" > "$counter"',
       `if [ "$attempt" -lt ${successAttempt} ]; then`,
-      '  printf "package is being processed\\n" >&2',
+      `  echo ${JSON.stringify(message)} >&2`,
       "  exit 1",
       "fi",
       'printf "9.9.9\\n"',
@@ -39,8 +39,8 @@ async function npmFixture(successAttempt: number) {
 }
 
 describe("published package smoke script", () => {
-  it("waits beyond the former eight-attempt npm processing window", async () => {
-    const fixture = await npmFixture(10);
+  it("waits beyond the former 24-attempt npm processing window", async () => {
+    const fixture = await npmFixture(85, "npm error code E404");
     const result = await execFileAsync("node", [SCRIPT_PATH, "--spec", "agentplane@9.9.9"], {
       cwd: process.cwd(),
       env: {
@@ -51,7 +51,21 @@ describe("published package smoke script", () => {
     });
 
     expect(result.stdout).toContain("agentplane@9.9.9 is visible");
-    expect(await readFile(fixture.counter, "utf8")).toBe("10");
+    expect(await readFile(fixture.counter, "utf8")).toBe("85");
+  });
+
+  it("stops immediately on a permanent npm error", async () => {
+    const fixture = await npmFixture(2, "npm error code E403");
+    await expect(
+      execFileAsync("node", [SCRIPT_PATH, "--spec", "agentplane@9.9.9"], {
+        env: {
+          ...process.env,
+          PATH: `${fixture.root}${path.delimiter}${process.env.PATH ?? ""}`,
+          AGENTPLANE_PUBLISH_SMOKE_DELAY_MS: "0",
+        },
+      }),
+    ).rejects.toThrow("E403");
+    expect(await readFile(fixture.counter, "utf8")).toBe("1");
   });
 
   it("rejects unbounded retry configuration", async () => {

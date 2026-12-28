@@ -50,6 +50,7 @@ async function writeTaskReadme(
     verificationText?: string;
     docUpdatedAt?: string;
     title?: string;
+    description?: string;
     tags?: string[];
     taskKind?: string;
     mutationScope?: string;
@@ -122,7 +123,7 @@ async function writeTaskReadme(
       doc_version: 3,
       doc_updated_at: docUpdatedAt,
       doc_updated_by: "CODER",
-      description: "release task",
+      description: opts.description ?? "release task",
       sections: {
         Summary: "Release task summary",
         Scope: "scope",
@@ -147,12 +148,21 @@ async function writePublishResult(root: string, payload: unknown) {
   return filePath;
 }
 
-function buildPublishResult(success = true) {
+function evidence(root: string, receipt: string, command: "prepare" | "apply", target: string) {
+  const flag = command === "prepare" ? "--release-sha" : "--task-id";
+  return execFileAsync(
+    "bun",
+    [SCRIPT_PATH, command, flag, target, "--publish-result", receipt, "--repo", "example/repo"],
+    { cwd: root },
+  );
+}
+
+function buildPublishResult(sha: string, success = true) {
   return {
     success,
     reasonCode: success ? "publish_succeeded" : "publish_incomplete",
     message: success ? "ok" : "not ok",
-    sha: "abc123def4567890",
+    sha,
     version: "0.3.15",
     tag: "v0.3.15",
     packages: {
@@ -216,7 +226,7 @@ describe("release-task-evidence script", () => {
     const taskId = "202604191130-JWBEB7";
     await writeTaskReadme(root, taskId);
     const releaseSha = await commitAll(root, "release v0.3.15");
-    const publishResultPath = await writePublishResult(root, buildPublishResult(true));
+    const publishResultPath = await writePublishResult(root, buildPublishResult(releaseSha));
 
     const result = await execFileAsync(
       "bun",
@@ -275,7 +285,7 @@ describe("release-task-evidence script", () => {
     const taskId = "202604191130-JWBEB7";
     await writeTaskReadme(root, taskId);
     const releaseSha = await commitAll(root, "release v0.3.15");
-    const publishResultPath = await writePublishResult(root, buildPublishResult(true));
+    const publishResultPath = await writePublishResult(root, buildPublishResult(releaseSha));
 
     const result = await execFileAsync(
       "bun",
@@ -323,7 +333,7 @@ describe("release-task-evidence script", () => {
       env: process.env,
     });
     const releaseSha = shaStdout.trim();
-    const publishResultPath = await writePublishResult(root, buildPublishResult(true));
+    const publishResultPath = await writePublishResult(root, buildPublishResult(releaseSha));
 
     const result = await execFileAsync(
       "bun",
@@ -349,6 +359,112 @@ describe("release-task-evidence script", () => {
     expect(payload.task_id).toBe(taskId);
   }, 60_000);
 
+  it.each([
+    ["historical description", "Release 0.3.9", ["release-0.3.9"], "release", false],
+    ["description alone on a touched task", "Publish patch", ["release"], "release", true],
+    ["incidental tag", "Publish patch", ["roadmap-0.3.15"], "release", false],
+    ["unrelated commit", "Update docs", ["release", "v0.3.15"], "code", true],
+    ["different release", "Release 0.3.14", ["release"], "release", true],
+    ["prerelease", "Release v0.3.15-beta.1", ["release"], "release", true],
+    ["conflicting tag", "Release v0.3.14", ["release-0.3.15"], "release", true],
+  ] as const)("refuses evidence attribution for %s", async (_, title, tags, kind, touched) => {
+    const root = await initRepo();
+    const id = "202604191130-OLDREL";
+    const file = await writeTaskReadme(root, id, {
+      title,
+      tags: [...tags],
+      taskKind: kind,
+      mutationScope: kind,
+      description: "Historical plan covers 0.3.10 through 0.3.15.",
+    });
+    const before = await readFile(file, "utf8");
+    if (!touched) await commitAll(root, "previous release");
+    await writeFile(path.join(root, "README.md"), "release");
+    const sha = await commitAll(root, "publish");
+    const receipt = await writePublishResult(root, buildPublishResult(sha));
+    const failure = evidence(root, receipt, "prepare", sha);
+    await expect(failure).rejects.toMatchObject({ code: 1 });
+    const { stdout, stderr } = await failure.catch(
+      (error: { stdout: string; stderr: string }) => error,
+    );
+    expect(stderr).toContain("no matching DONE release task");
+    expect(JSON.parse(stdout)).toMatchObject({
+      actionable: false,
+      task_id: null,
+      readme_path: null,
+      closure_branch: null,
+    });
+    await expect(evidence(root, receipt, "apply", id)).rejects.toThrow(/does not match/);
+    expect(await readFile(file, "utf8")).toBe(before);
+  });
+
+  it.each([
+    ["Publish v0.3.15", ["release"]],
+    ["Publish patch", ["release-0.3.15"]],
+  ] as const)("resolves a unique release from %s without a task diff", async (title, tags) => {
+    const root = await initRepo();
+    const id = "202604191130-NEWREL";
+    await writeTaskReadme(root, id, { title, tags: [...tags], taskKind: "release" });
+    await commitAll(root, "release task");
+    await writeFile(path.join(root, "README.md"), "release");
+    const sha = await commitAll(root, "publish");
+    const receipt = await writePublishResult(root, buildPublishResult(sha));
+    const { stdout } = await evidence(root, receipt, "prepare", sha);
+    expect(JSON.parse(stdout)).toMatchObject({ actionable: true, task_id: id });
+  });
+
+  it.each([
+    [
+      "202608041057-WZRXEX",
+      "0.7.2",
+      "Disambiguate hosted release evidence task selection",
+      "pre-merge closure",
+    ],
+    [
+      "202608041322-M26FS0",
+      "0.7.3",
+      "Stabilize hosted release evidence closeout",
+      "refresh task artifacts after commit",
+    ],
+  ])(
+    "binds unversioned release task %s through its release commit",
+    async (id, version, title, action) => {
+      const root = await initRepo();
+      const file = await writeTaskReadme(root, id, {
+        title,
+        taskKind: "release",
+        mutationScope: "release",
+        description: "Historical comparison with v0.7.1.",
+      });
+      const sha = await commitAll(root, `🧩 ${id.split("-")[1]} task: ${action}`);
+      const receipt = await writePublishResult(root, {
+        ...buildPublishResult(sha),
+        version,
+        tag: `v${version}`,
+      });
+      const { stdout } = await evidence(root, receipt, "prepare", sha);
+      expect(JSON.parse(stdout)).toMatchObject({ actionable: true, task_id: id });
+      await evidence(root, receipt, "apply", id);
+      expect(await readFile(file, "utf8")).toContain(`Hosted publish confirmed for v${version}.`);
+    },
+  );
+
+  it("rejects an unrelated release task added after the published SHA", async () => {
+    const root = await initRepo();
+    await writeFile(path.join(root, "README.md"), "published");
+    const sha = await commitAll(root, "publish");
+    const id = "202604191130-NEWREL";
+    const file = await writeTaskReadme(root, id, { taskKind: "release", title: "Publish patch" });
+    const later = await commitAll(root, "NEWREL task: closure");
+    const before = await readFile(file, "utf8");
+    const receipt = await writePublishResult(root, buildPublishResult(sha));
+    await expect(evidence(root, receipt, "prepare", later)).rejects.toThrow(
+      /Release SHA does not match/,
+    );
+    await expect(evidence(root, receipt, "apply", id)).rejects.toThrow(/does not match/);
+    expect(await readFile(file, "utf8")).toBe(before);
+  });
+
   it("ignores a version-matched code task that only carries release tags", async () => {
     const root = await initRepo();
     const releaseTaskId = "202604191130-RELEASE";
@@ -366,7 +482,7 @@ describe("release-task-evidence script", () => {
       mutationScope: "code",
     });
     const releaseSha = await commitAll(root, "close unrelated task before publish");
-    const publishResultPath = await writePublishResult(root, buildPublishResult(true));
+    const publishResultPath = await writePublishResult(root, buildPublishResult(releaseSha));
 
     const result = await execFileAsync(
       "bun",
@@ -413,7 +529,7 @@ describe("release-task-evidence script", () => {
     await mkdir(path.dirname(reviewPath), { recursive: true });
     await writeFile(reviewPath, "# Release review\n", "utf8");
     const releaseSha = await commitAll(root, "refresh publish task artifacts");
-    const publishResultPath = await writePublishResult(root, buildPublishResult(true));
+    const publishResultPath = await writePublishResult(root, buildPublishResult(releaseSha));
 
     const result = await execFileAsync(
       "bun",
@@ -464,7 +580,7 @@ describe("release-task-evidence script", () => {
       mutationScope: "release",
     });
     const releaseSha = await commitAll(root, "publish v0.3.15 and recover v0.3.14 evidence");
-    const publishResultPath = await writePublishResult(root, buildPublishResult(true));
+    const publishResultPath = await writePublishResult(root, buildPublishResult(releaseSha));
 
     const result = await execFileAsync(
       "bun",
@@ -499,7 +615,7 @@ describe("release-task-evidence script", () => {
       });
     }
     const releaseSha = await commitAll(root, "ambiguous release tasks");
-    const publishResultPath = await writePublishResult(root, buildPublishResult(true));
+    const publishResultPath = await writePublishResult(root, buildPublishResult(releaseSha));
 
     let stdout = "";
     try {
@@ -524,6 +640,9 @@ describe("release-task-evidence script", () => {
     const payload = JSON.parse(stdout) as { actionable: boolean; reason: string };
     expect(payload.actionable).toBe(false);
     expect(payload.reason).toContain("multiple DONE release tasks match v0.3.15");
+    await expect(
+      evidence(root, publishResultPath, "apply", "202604191130-RELEASE"),
+    ).rejects.toThrow(/does not match/);
   });
 
   it("marks prepare as non-actionable when publish-result is incomplete", async () => {
@@ -531,7 +650,7 @@ describe("release-task-evidence script", () => {
     const taskId = "202604191130-JWBEB7";
     await writeTaskReadme(root, taskId);
     const releaseSha = await commitAll(root, "release v0.3.15");
-    const publishResultPath = await writePublishResult(root, buildPublishResult(false));
+    const publishResultPath = await writePublishResult(root, buildPublishResult(releaseSha, false));
 
     let stdout = "";
     try {
@@ -575,8 +694,8 @@ describe("release-task-evidence script", () => {
         "<!-- END VERIFICATION RESULTS -->",
       ].join("\n"),
     });
-    await commitAll(root, "seed release task");
-    const publishResultPath = await writePublishResult(root, buildPublishResult(true));
+    const releaseSha = await commitAll(root, "seed release task");
+    const publishResultPath = await writePublishResult(root, buildPublishResult(releaseSha));
 
     const result = await execFileAsync(
       "bun",
@@ -656,8 +775,8 @@ describe("release-task-evidence script", () => {
     const readmePath = await writeTaskReadme(root, taskId, {
       verificationState: "pending",
     });
-    await commitAll(root, "seed pending release task");
-    const publishResultPath = await writePublishResult(root, buildPublishResult(true));
+    const releaseSha = await commitAll(root, "seed pending release task");
+    const publishResultPath = await writePublishResult(root, buildPublishResult(releaseSha));
 
     await execFileAsync(
       "bun",

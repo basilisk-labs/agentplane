@@ -76,9 +76,10 @@ jobs:
           ref: ${{ steps.ref.outputs.ref }}
           fetch-depth: 0
       - name: Checkout current workflow runtime
-        if: github.event_name == 'workflow_dispatch' && github.event.inputs.sha != ''
         uses: actions/checkout@v7
         with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
           path: .agentplane/.release/runtime
       - uses: actions/setup-node@v7
         with:
@@ -267,12 +268,8 @@ jobs:
             exit 1
           fi
 
-          CORE_PUBLISHED=false
-          RECIPES_PUBLISHED=false
-          CLI_PUBLISHED=false
-          if npm view "@agentplaneorg/core@${VERSION}" version >/dev/null 2>&1; then CORE_PUBLISHED=true; fi
-          if npm view "@agentplaneorg/recipes@${VERSION}" version >/dev/null 2>&1; then RECIPES_PUBLISHED=true; fi
-          if npm view "agentplane@${VERSION}" version >/dev/null 2>&1; then CLI_PUBLISHED=true; fi
+          STATE=$(node .agentplane/.release/runtime/scripts/release/npm-publication-state.mjs "$VERSION" .agentplane/.release/channel/plan.json)
+          read -r CORE_PUBLISHED RECIPES_PUBLISHED CLI_PUBLISHED <<< "$STATE"
 
           {
             if [ "${{ steps.source.outputs.release_ready_ok }}" != "true" ]; then
@@ -457,8 +454,8 @@ jobs:
           set -euo pipefail
           TAG="${{ needs.detect.outputs.tag }}"
           TAG_REF="refs/tags/${TAG}"
-          REMOTE_TAG_SHA="$(git ls-remote --tags origin "${TAG_REF}" | awk '{print $1}' | head -n1 || true)"
-          REMOTE_PEELED_SHA="$(git ls-remote --tags origin "${TAG_REF}^{}" | awk '{print $1}' | head -n1 || true)"
+          REMOTE_TAG_SHA="$(git ls-remote --tags origin "${TAG_REF}" | awk '{print $1}' | head -n1)"
+          REMOTE_PEELED_SHA="$(git ls-remote --tags origin "${TAG_REF}^{}" | awk '{print $1}' | head -n1)"
           RESOLVED_REMOTE_SHA="${REMOTE_PEELED_SHA:-$REMOTE_TAG_SHA}"
 
           if [ -n "${RESOLVED_REMOTE_SHA}" ]; then
@@ -550,6 +547,7 @@ jobs:
             --manifest .agentplane/.release/publish/distribution/release-distribution.json \
             --out .agentplane/.release/publish/scoop
       - name: Checkout current setup publication runtime
+        id: publication_runtime
         uses: actions/checkout@v7
         with:
           ref: ${{ github.workflow_sha }}
@@ -562,6 +560,19 @@ jobs:
           node .agentplane/.release/runtime/scripts/render-setup-agentplane-action.mjs \
             --manifest .agentplane/.release/publish/distribution/release-distribution.json \
             --out .agentplane/.release/publish/setup-agentplane
+      - name: Confirm npm publication state
+        shell: bash
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+          DETECTED: ${{ needs.detect.outputs.core_published }} ${{ needs.detect.outputs.recipes_published }} ${{ needs.detect.outputs.cli_published }}
+          TAG_EXISTS: ${{ steps.tag_state.outputs.tag_exists }}
+        run: |
+          set -euo pipefail
+          STATE=$(node .agentplane/.release/runtime/scripts/release/npm-publication-state.mjs "$VERSION")
+          if [[ "$STATE" != "$DETECTED" || ( "$TAG_EXISTS" != false && "$STATE" != "true true true" ) ]]; then
+            echo "npm publication state changed or conflicts with an existing tag" >&2
+            exit 1
+          fi
       - name: Write npm auth config
         shell: bash
         run: |
@@ -576,7 +587,7 @@ jobs:
           fi
       - name: Publish @agentplaneorg/core
         id: publish_core
-        if: needs.detect.outputs.core_published != 'true'
+        if: needs.detect.outputs.core_published == 'false'
         working-directory: packages/core
         shell: bash
         run: |
@@ -584,7 +595,7 @@ jobs:
           npm publish --provenance --access public --tag "${{ needs.detect.outputs.npm_tag }}"
       - name: Publish @agentplaneorg/recipes
         id: publish_recipes
-        if: needs.detect.outputs.recipes_published != 'true'
+        if: needs.detect.outputs.recipes_published == 'false'
         working-directory: packages/recipes
         shell: bash
         run: |
@@ -592,7 +603,7 @@ jobs:
           npm publish --provenance --access public --tag "${{ needs.detect.outputs.npm_tag }}"
       - name: Publish agentplane
         id: publish_cli
-        if: needs.detect.outputs.cli_published != 'true'
+        if: needs.detect.outputs.cli_published == 'false'
         working-directory: packages/agentplane
         shell: bash
         run: |
@@ -600,7 +611,9 @@ jobs:
           npm publish --provenance --access public --tag "${{ needs.detect.outputs.npm_tag }}"
       - name: Post-publish npm smoke
         id: post_publish_smoke
-        run: bun run release:smoke:published
+        run: |
+          node .agentplane/.release/runtime/scripts/release/check-published-packages.mjs
+          node .agentplane/.release/runtime/scripts/generate-release-distribution.mjs --verify-published
       - name: Publish GHCR image
         id: publish_ghcr
         shell: bash
@@ -820,7 +833,7 @@ jobs:
           set -euo pipefail
           node -e "const fs=require('node:fs'); const payload=JSON.parse(fs.readFileSync('.agentplane/.release/publish/publish-result.json','utf8')); if (!payload.success) { console.error(payload.message); process.exit(1); }"
       - name: Prepare release task evidence
-        if: always()
+        if: always() && steps.publication_runtime.outcome == 'success'
         id: release_evidence
         continue-on-error: true
         env:
@@ -829,7 +842,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .agentplane/.release/publish
-          if ! bun scripts/release-task-evidence.mjs prepare \
+          # Install the workflow runtime's dependencies without changing the release cwd.
+          if ! (cd .agentplane/.release/runtime && bun install --frozen-lockfile --ignore-scripts --filter=@agentplaneorg/core) ||
+            ! bun --no-install .agentplane/.release/runtime/scripts/release-task-evidence.mjs prepare \
             --release-sha "${RELEASE_SHA}" \
             --publish-result .agentplane/.release/publish/publish-result.json \
             --repo "${REPO}" > .agentplane/.release/publish/release-task-evidence.json; then

@@ -1,6 +1,15 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  lstatSync,
+  readdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -32,6 +41,7 @@ function usage() {
     "  --sha <git-sha>         Release git SHA (default: git rev-parse HEAD)",
     "  --repo <owner/name>     GitHub repository (default: basilisk-labs/agentplane)",
     "  --standalone-check-mode Generate standalone assets with synthetic Node and skipped install",
+    "  --verify-published      Check the distribution against the exact public npm tarball",
     "  --check                 Generate into a temporary directory and validate outputs",
     "  --json                  Emit the manifest JSON to stdout",
     "  --help, -h              Show this help text",
@@ -68,7 +78,7 @@ async function readCliPackage(repoRoot) {
 function parseArgs(argv, repoRoot) {
   const { flags } = parseScriptArgs(argv, {
     valueFlags: ["out", "version", "tag", "sha", "repo"],
-    booleanFlags: ["check", "json", "help", "standalone-check-mode"],
+    booleanFlags: ["verify-published", "check", "json", "help", "standalone-check-mode"],
   });
   const help = Boolean(flags.help);
   const outDir = path.resolve(repoRoot, flags.out ?? DEFAULT_OUT_DIR);
@@ -78,6 +88,7 @@ function parseArgs(argv, repoRoot) {
   const repo = typeof flags.repo === "string" ? flags.repo.trim() : DEFAULT_REPO;
   return {
     help,
+    verifyPublished: Boolean(flags["verify-published"]),
     outDir,
     version,
     tag,
@@ -142,12 +153,66 @@ function npmTarballUrl(packageName, version) {
   return `https://registry.npmjs.org/${encodeURIComponent(packageName)}/-/${unscoped}-${version}.tgz`;
 }
 
+// The registry can serve metadata before the corresponding tarball is visible.
+async function publishedDigest(url) {
+  const deadline = performance.now() + 600_000;
+  while (performance.now() < deadline) {
+    const remaining = Math.ceil(deadline - performance.now());
+    if (remaining <= 0) break;
+    const response = await fetch(url, {
+      redirect: "error",
+      signal: AbortSignal.timeout(Math.min(remaining, 30_000)),
+    });
+    if (response.status === 200) {
+      const bytes = await response.arrayBuffer();
+      if (performance.now() >= deadline) break;
+      return createHash("sha256").update(new Uint8Array(bytes)).digest("hex");
+    }
+    await response.body?.cancel();
+    if (response.status !== 404) throw new Error(`npm tarball HTTP ${response.status}`);
+    const delay = Math.min(5000, Math.ceil(deadline - performance.now()));
+    if (delay <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+  throw new Error("npm tarball visibility deadline exceeded");
+}
+
 function packCliPackage(repoRoot, outDir) {
   const cacheDir = path.join(repoRoot, ".agentplane", ".npm-cache");
-  const stdout = run("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", outDir], {
-    cwd: path.join(repoRoot, CLI_PACKAGE_DIR),
-    env: { ...process.env, NPM_CONFIG_CACHE: cacheDir },
-  });
+  const source = path.join(repoRoot, CLI_PACKAGE_DIR);
+  const stage = mkdtempSync(path.join(os.tmpdir(), "agentplane-npm-"));
+  let stdout;
+  try {
+    // Pack the checked build without running historical lifecycle scripts or mutating dist.
+    cpSync(source, stage, {
+      recursive: true,
+      filter(file) {
+        if (file === path.join(source, "node_modules")) return false;
+        if (lstatSync(file).isSymbolicLink()) throw new Error("Unexpected link in CLI package");
+        return true;
+      },
+    });
+    const manifest = path.join(stage, "dist", ".build-manifest.json");
+    if (existsSync(manifest) || existsSync(path.join(stage, "dist", "cli.js"))) {
+      run(process.execPath, [
+        fileURLToPath(new URL("../release/manifest.mjs", import.meta.url)),
+        "sanitize",
+        stage,
+      ]);
+    }
+    // Preserve executable bits independently of the builder's umask.
+    for (const name of readdirSync(stage, { recursive: true })) {
+      const file = path.join(stage, name);
+      const stat = lstatSync(file);
+      if (stat.isFile()) chmodSync(file, stat.mode & 0o111 ? 0o755 : 0o644);
+    }
+    stdout = run("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", outDir], {
+      cwd: stage,
+      env: { ...process.env, NPM_CONFIG_CACHE: cacheDir },
+    });
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
+  }
   const jsonMatch = /(^|\n)(\[\s*\{[\s\S]*\]\s*)$/u.exec(stdout);
   if (!jsonMatch) {
     throw new Error("npm pack did not emit JSON for the agentplane package");
@@ -514,6 +579,25 @@ const main = defineScript({
     const args = parseArgs(context.argv, repoRoot);
     if (args.help) {
       context.stdout.write(`${usage()}\n`);
+      return;
+    }
+    if (args.verifyPublished) {
+      const manifest = await readJson(path.join(args.outDir, DISTRIBUTION_MANIFEST_NAME));
+      const cli = manifest.packages?.agentplane;
+      const { version } = await readCliPackage(repoRoot);
+      const url = npmTarballUrl("agentplane", version);
+      if (
+        manifest.version !== version ||
+        cli?.name !== "agentplane" ||
+        cli.version !== version ||
+        cli.npmTarballUrl !== url
+      ) {
+        throw new Error("Unexpected npm tarball identity");
+      }
+      const digest = await publishedDigest(url);
+      if (digest !== cli.npmTarballSha256)
+        throw new Error("Published npm tarball checksum mismatch");
+      context.stdout.write(`Verified ${url} sha256=${digest}\n`);
       return;
     }
     const manifest = await buildDistribution(repoRoot, args);
