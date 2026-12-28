@@ -77,17 +77,7 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
           env: cleanGitEnv(),
         },
       );
-      const publishRemotePath = await mkdtemp(
-        path.join(os.tmpdir(), "agentplane-pr-open-push-fail-remote-"),
-      );
-      await execFileAsync("git", ["init", "--bare", publishRemotePath], {
-        cwd: root,
-        env: cleanGitEnv(),
-      });
-      await execFileAsync("git", ["remote", "set-url", "--push", "origin", publishRemotePath], {
-        cwd: root,
-        env: cleanGitEnv(),
-      });
+      await configurePushableOrigin(root);
       await runCliSilent(["branch", "base", "set", "main", "--root", root]);
 
       let taskId = "";
@@ -131,7 +121,7 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
           "const { spawnSync } = require('node:child_process');",
           `const realGit = ${JSON.stringify(realGitStdout.trim())};`,
           "const args = process.argv.slice(2);",
-          "if (args[0] === 'push' && args.includes('--no-verify')) {",
+          "if (args[0] === 'push') {",
           "  console.error('simulated task branch publish failure');",
           "  process.exit(1);",
           "}",
@@ -160,6 +150,7 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
           root,
         ]);
         expect(code, io.stderr).toBe(5);
+        expect(io.stderr).toContain("simulated task branch publish failure");
       } finally {
         io.restore();
         process.env.PATH = originalPath;
@@ -186,7 +177,7 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
   );
 
   it(
-    "pr open publishes HEAD to the task branch ref when the local branch tracks origin/main",
+    "pr open rejects inherited origin/main and publishes only after the upstream is unset",
     async () => {
       const root = await mkGitRepoRootWithBranch("main");
       const config = defaultConfig();
@@ -281,7 +272,7 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
 
       const io = captureStdIO();
       try {
-        const code = await runCli([
+        const args = [
           "pr",
           "open",
           taskId,
@@ -291,8 +282,20 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
           branch,
           "--root",
           root,
-        ]);
-        expect(code).toBe(0);
+        ];
+        expect(await runCli(args)).toBe(4);
+        expect(io.stderr).toContain("Publication upstream changed");
+        const unpublished = await execFileAsync(
+          "git",
+          ["ls-remote", "--heads", publishRemotePath, `refs/heads/${branch}`],
+          { cwd: root, env: cleanGitEnv() },
+        );
+        expect(unpublished.stdout).toBe("");
+        await execFileAsync("git", ["branch", "--unset-upstream"], {
+          cwd: root,
+          env: cleanGitEnv(),
+        });
+        expect(await runCli(args), io.stderr).toBe(0);
         expect(io.stdout).toContain("created GitHub PR #916");
       } finally {
         io.restore();
@@ -344,7 +347,7 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
       cwd: root,
       env: cleanGitEnv(),
     });
-    await configurePushableOrigin(root);
+    const publishRemotePath = await configurePushableOrigin(root);
     await runCliSilent(["branch", "base", "set", "main", "--root", root]);
 
     let taskId = "";
@@ -378,11 +381,6 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
       cwd: root,
       env: cleanGitEnv(),
     });
-    const publishRemotePath = await mkdtemp(path.join(os.tmpdir(), "agentplane-pr-open-publish-"));
-    await execFileAsync("git", ["init", "--bare", publishRemotePath], {
-      cwd: root,
-      env: cleanGitEnv(),
-    });
     await execFileAsync(
       "git",
       ["remote", "add", "publish", "https://github.com/example/repo.git"],
@@ -408,31 +406,8 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
       scenarioName: "open-first-pass-final-head",
       branch,
       packetCommitSubject,
-      publishRemote: "publish",
+      publishRemote: publishRemotePath,
     });
-    const { stdout: realGit } = await execFileAsync("which", ["git"], {
-      cwd: root,
-      env: cleanGitEnv(),
-    });
-    // Preserve hosted remote identity while using an isolated local Git transport.
-    const fakeGitPath = path.join(fakeBin, "git");
-    await writeFile(
-      fakeGitPath,
-      [
-        "#!/usr/bin/env node",
-        "const { spawnSync } = require('node:child_process');",
-        "const args = process.argv.slice(2);",
-        "if (['push', 'fetch', 'ls-remote'].includes(args[0])) {",
-        `  args.unshift('-c', ${JSON.stringify(`url.${publishRemotePath}.insteadOf=https://github.com/example/repo.git`)});`,
-        "}",
-        `const result = spawnSync(${JSON.stringify(realGit.trim())}, args, { stdio: 'inherit', env: process.env });`,
-        "if (result.error) throw result.error;",
-        "process.exit(result.status ?? 1);",
-        "",
-      ].join("\n"),
-      "utf8",
-    );
-    await chmod(fakeGitPath, 0o755);
     const originalPath = process.env.PATH;
     process.env.PATH = `${fakeBin}${path.delimiter}${originalPath ?? ""}`;
     process.env.AGENTPLANE_GH_LOG = logPath;
@@ -493,7 +468,7 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
       cwd: root,
       env: cleanGitEnv(),
     });
-    await configurePushableOrigin(root);
+    const publishRemotePath = await configurePushableOrigin(root);
     await runCliSilent(["branch", "base", "set", "main", "--root", root]);
 
     let taskId = "";
@@ -527,15 +502,7 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
       cwd: root,
       env: cleanGitEnv(),
     });
-    const publishRemotePath = await mkdtemp(path.join(os.tmpdir(), "agentplane-pr-open-origin-"));
-    await execFileAsync("git", ["init", "--bare", publishRemotePath], {
-      cwd: root,
-      env: cleanGitEnv(),
-    });
-    await execFileAsync("git", ["remote", "set-url", "--push", "origin", publishRemotePath], {
-      cwd: root,
-      env: cleanGitEnv(),
-    });
+
     const { fakeBin } = await installFakeGhPrApi({
       scenarioName: "open-unpublished-branch",
       publishRemote: publishRemotePath,
@@ -566,7 +533,7 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
         "--root",
         root,
       ]);
-      expect(code).toBe(0);
+      expect(code, io.stderr).toBe(0);
       expect(io.stdout).toContain("created GitHub PR #912");
       expect(io.stdout).not.toContain("remote change-request creation staged");
       expect(io.stdout).not.toContain("not yet published on origin");
@@ -607,7 +574,7 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
       cwd: root,
       env: cleanGitEnv(),
     });
-    await configurePushableOrigin(root);
+    const publishRemotePath = await configurePushableOrigin(root);
     await runCliSilent(["branch", "base", "set", "main", "--root", root]);
 
     let taskId = "";
@@ -638,17 +605,6 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
     const branch = `task/${taskId}/unpushed-committed-artifacts`;
     await execFileAsync("git", ["checkout", "-b", branch], { cwd: root, env: cleanGitEnv() });
     await execFileAsync("git", ["commit", "--allow-empty", "-m", "chore branch publish seed"], {
-      cwd: root,
-      env: cleanGitEnv(),
-    });
-    const publishRemotePath = await mkdtemp(
-      path.join(os.tmpdir(), "agentplane-pr-open-origin-committed-"),
-    );
-    await execFileAsync("git", ["init", "--bare", publishRemotePath], {
-      cwd: root,
-      env: cleanGitEnv(),
-    });
-    await execFileAsync("git", ["remote", "set-url", "--push", "origin", publishRemotePath], {
       cwd: root,
       env: cleanGitEnv(),
     });
@@ -702,7 +658,7 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
         "--root",
         root,
       ]);
-      expect(code).toBe(0);
+      expect(code, io.stderr).toBe(0);
       expect(io.stdout).toContain("created GitHub PR #913");
       expect(io.stdout).not.toContain("remote change-request creation staged");
       expect(io.stdout).not.toContain("not yet published on origin");
@@ -739,7 +695,7 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
           env: cleanGitEnv(),
         },
       );
-      await configurePushableOrigin(root);
+      const publishRemotePath = await configurePushableOrigin(root);
       await runCliSilent(["branch", "base", "set", "main", "--root", root]);
 
       let taskId = "";
@@ -770,18 +726,6 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
       const branch = `task/${taskId}/published-head`;
       await execFileAsync("git", ["checkout", "-b", branch], { cwd: root, env: cleanGitEnv() });
       await execFileAsync("git", ["commit", "--allow-empty", "-m", "chore branch publish seed"], {
-        cwd: root,
-        env: cleanGitEnv(),
-      });
-
-      const publishRemotePath = await mkdtemp(
-        path.join(os.tmpdir(), "agentplane-pr-open-existing-head-"),
-      );
-      await execFileAsync("git", ["init", "--bare", publishRemotePath], {
-        cwd: root,
-        env: cleanGitEnv(),
-      });
-      await execFileAsync("git", ["remote", "set-url", "--push", "origin", publishRemotePath], {
         cwd: root,
         env: cleanGitEnv(),
       });
@@ -830,6 +774,7 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
         env: cleanGitEnv(),
       });
       const realGit = realGitStdout.trim();
+      const redundantPush = path.join(fakeGitBin, "redundant-push");
       const fakeGitPath = path.join(fakeGitBin, "git");
       await writeFile(
         fakeGitPath,
@@ -839,14 +784,11 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
           `const realGit = ${JSON.stringify(realGit)};`,
           `const publishRemote = ${JSON.stringify(publishRemotePath)};`,
           "const args = process.argv.slice(2);",
-          "if (args[0] === 'remote' && args[1] === 'get-url' && args[2] === '--push' && args[3] === 'origin') {",
-          "  console.log(publishRemote);",
-          "  process.exit(0);",
-          "}",
-          "if (args[0] === 'push' && args.includes('--no-verify')) {",
+          "if (args[0] === 'push') {",
           '  const local = execFileSync(realGit, ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();',
           `  const published = execFileSync(realGit, ["--git-dir", publishRemote, "rev-parse", ${JSON.stringify(`refs/heads/${branch}`)}], { encoding: "utf8" }).trim();`,
           "  if (local === published) {",
+          `    require("node:fs").writeFileSync(${JSON.stringify(redundantPush)}, local);`,
           "    console.error('redundant push of an already published head');",
           "    process.exit(1);",
           "  }",
@@ -875,8 +817,9 @@ describe("runCli pr open flow git publishing", { timeout: PR_FLOW_INTEGRATION_TI
           "--root",
           root,
         ]);
-        expect(code).toBe(0);
+        expect(code, io.stderr).toBe(0);
         expect(io.stdout).toContain("created GitHub PR #914");
+        expect(await pathExists(redundantPush)).toBe(false);
         expect(io.stdout).not.toContain("remote change-request creation staged");
       } finally {
         io.restore();

@@ -132,11 +132,15 @@ export async function runPrOpenSync(
       throw new Error("Publication provider payload changed");
     await beforeWrite!(true, payload);
   };
+  const uncertainCreate = common.existingMeta?.artifact_state_reason?.includes(
+    "create outcome uncertain",
+  );
   const observedChangeRequest = identity
     ? await observeExistingChangeRequestByBranch({
         gitRoot: common.resolved.gitRoot,
         branch: common.branch,
         baseBranch: providerBase,
+        ...(uncertainCreate ? { requireUnique: true } : {}),
         identity,
       }).then((result) => {
         if (result.state === "unavailable" && opts.remoteMode !== "sync-only")
@@ -152,7 +156,7 @@ export async function runPrOpenSync(
     body?: unknown;
   } | null;
   if (
-    common.existingMeta?.artifact_state_reason?.includes("create outcome uncertain") &&
+    uncertainCreate &&
     (uncertainProof?.headSha !== common.headSha ||
       uncertainProof?.headRef !== common.branch ||
       uncertainProof?.base !== providerBase ||
@@ -183,7 +187,7 @@ export async function runPrOpenSync(
       artifactState: "open",
     };
   } else {
-    if (common.existingMeta?.artifact_state_reason?.includes("create outcome uncertain"))
+    if (uncertainCreate)
       throw new Error("Provider create outcome uncertain; reconcile before another attempt");
     if (identity && !common.headSha) throw new Error("Prepared publication HEAD is unavailable");
     const createdChangeRequest = identity

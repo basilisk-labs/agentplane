@@ -45,7 +45,8 @@ async function installFakeGlab(opts: {
     `if (endpoint.includes("/merge_requests?") && method === "GET") { process.stdout.write("[]"); process.exit(0); }`,
     `if ((endpoint.endsWith("/merge_requests") && method === "POST") || (endpoint.endsWith("/merge_requests/42") && method === "GET")) {`,
     `  const sha = execFileSync("git", ["--git-dir", ${JSON.stringify(opts.publishRemote)}, "rev-parse", ${JSON.stringify(`refs/heads/${opts.branch}`)}], { encoding: "utf8" }).trim();`,
-    `  process.stdout.write(JSON.stringify({ iid: 42, web_url: "https://gitlab.com/example/repo/-/merge_requests/42", state: "opened", source_branch: ${JSON.stringify(opts.branch)}, target_branch: "main", source_project_id: 7, sha, has_conflicts: false, detailed_merge_status: "mergeable", diff_refs: { base_sha: "base-sha", head_sha: sha } })); process.exit(0);`,
+    '  const payload = method === "POST" ? JSON.parse(fs.readFileSync(0, "utf8")) : {};',
+    `  process.stdout.write(JSON.stringify({ title: payload.title, description: payload.description, iid: 42, web_url: "https://gitlab.com/example/repo/-/merge_requests/42", state: "opened", source_branch: ${JSON.stringify(opts.branch)}, target_branch: "main", source_project_id: 7, sha, has_conflicts: false, detailed_merge_status: "mergeable", diff_refs: { base_sha: "base-sha", head_sha: sha } })); process.exit(0);`,
     "}",
     "process.stderr.write(`unexpected glab endpoint: ${method} ${endpoint}`);",
     "process.exit(4);",
@@ -150,7 +151,7 @@ describe("runCli GitLab change-request flow", { timeout: PR_FLOW_INTEGRATION_TIM
       .split("\n")
       .filter(Boolean)
       .map((line) => JSON.parse(line) as string[]);
-    expect(calls.length).toBeGreaterThan(0);
+    expect(calls.filter((args) => args.includes("POST"))).toHaveLength(1);
     expect(calls.every((args) => args[0] === "api" && args.includes("--hostname"))).toBe(true);
     expect(calls.some((args) => args.includes("projects/example%2Frepo/merge_requests/42"))).toBe(
       true,

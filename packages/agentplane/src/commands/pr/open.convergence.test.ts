@@ -1,10 +1,11 @@
 import type * as AutoCommit from "./internal/auto-commit.js";
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { cleanGitEnv } from "@agentplane/testkit/cli-core-pr-flow";
+import * as glab from "./internal/glab-api.js";
 import * as provider from "./internal/change-request-provider.js";
 import { runPrOpenSync } from "./internal/sync-open-step.js";
 import type { PrSyncCommonState } from "./internal/sync-model.js";
@@ -282,11 +283,18 @@ describe("native PR publication artifact convergence", () => {
     expect(mocks.pushTaskBranchUpstreamIfConfigured).not.toHaveBeenCalled();
     expect(mocks.resolvePrFlowStatus).not.toHaveBeenCalled();
   });
-});
 
-describe("exact provider write boundary", () => {
-  it.each(["observation", "uncertain", "uncertain-absent"] as const)(
-    "rejects a materialized HEAD changed during %s before creation",
+  const phases = [
+    "observation",
+    "uncertain",
+    "uncertain-absent",
+    "ambiguous",
+    "unique",
+    "ordinary",
+    "gitlab-ambiguous",
+  ] as const;
+  it.each(phases)(
+    "checks publication safety during %s before provider creation or binding",
     async (phase) => {
       const root = await mkdtemp(path.join(os.tmpdir(), "publication-provider-drift-"));
       const git = async (...args: string[]) => {
@@ -307,8 +315,9 @@ describe("exact provider write boundary", () => {
         const dir = path.join(root, "pr");
         await mkdir(dir);
         await writeFile(path.join(dir, "review.md"), "Review\n");
+        const gitlab = phase === "gitlab-ambiguous";
         const identity = {
-          provider: "github",
+          provider: gitlab ? ("gitlab" as const) : ("github" as const),
           hostname: "example.invalid",
           remote: "origin",
           sourceProject: "owner/repo",
@@ -362,6 +371,7 @@ describe("exact provider write boundary", () => {
             priority: "medium",
             owner: "CODER",
             depends_on: [],
+            verify: [],
             tags: [],
             extensions: {},
           },
@@ -391,6 +401,102 @@ describe("exact provider write boundary", () => {
         } as PrSyncCommonState;
         observe.mockResolvedValueOnce({ state: "absent" } as never);
         const materialized = await runPrOpenSync(common, { remoteMode: "sync-only" });
+        if (gitlab || phase === "ambiguous" || phase === "unique" || phase === "ordinary") {
+          observe.mockRestore();
+          const lookup = vi.spyOn(provider, "observeExistingChangeRequestByBranch");
+          const reason = gitlab
+            ? "Existing GitLab MR differs from prepared HEAD"
+            : "GitHub create outcome uncertain; reconcile before another attempt";
+          if (phase !== "ordinary") {
+            await writeFile(
+              common.metaPath,
+              JSON.stringify({
+                ...materialized.meta,
+                artifact_state: "remote_failed",
+                artifact_state_reason: reason,
+              }),
+            );
+          }
+          const readMeta = async () =>
+            JSON.parse(await readFile(common.metaPath, "utf8")) as typeof materialized.meta;
+          const api = vi.spyOn(glab, "runGlabApiJson");
+          if (gitlab) {
+            const mr = {
+              iid: 6947,
+              state: "opened",
+              source_project_id: 1,
+              source_branch: branch,
+              target_branch: "main",
+              sha: head,
+            };
+            api.mockImplementation(({ endpoint }) => {
+              if (endpoint.includes("/merge_requests?"))
+                return Promise.resolve([mr, { ...mr, iid: 6948 }]);
+              if (endpoint.endsWith("/merge_requests/6947")) return Promise.resolve(mr);
+              return Promise.resolve({ id: 1 });
+            });
+          } else {
+            const title = await readFile(common.githubTitlePath, "utf8");
+            const record = {
+              number: 6947,
+              state: "open",
+              head: { ref: branch, sha: head },
+              base: { ref: "main" },
+              title: title.trim(),
+              body: await readFile(common.githubBodyPath, "utf8"),
+            };
+            const rows = phase === "unique" ? [record] : [record, { ...record, number: 6948 }];
+            const script = path.join(root, ".git", "lookup.cjs");
+            await writeFile(
+              script,
+              `const rows = ${JSON.stringify(rows)};
+            console.log(JSON.stringify(process.argv.some(arg => arg.endsWith("/pulls/6947")) ? rows[0] : rows));`,
+            );
+            vi.stubEnv("AGENTPLANE_GH_BIN", process.execPath);
+            vi.stubEnv("AGENTPLANE_GH_ARGS", JSON.stringify([script]));
+          }
+          mocks.syncPrArtifacts
+            .mockReset()
+            .mockImplementation(async (opts: Parameters<typeof runPrOpenSync>[1]) => ({
+              ...(await runPrOpenSync({ ...common, existingMeta: await readMeta() }, opts)),
+              prDir: dir,
+              resolved: common.resolved,
+            }));
+          const result = await cmdPrOpen({
+            ctx,
+            cwd: root,
+            taskId,
+            author: "CODER",
+            quiet: true,
+          }).catch((error: unknown) => error);
+          const saved = await readMeta();
+          expect(create).not.toHaveBeenCalled();
+          expect(lookup).toHaveBeenCalled();
+          if (gitlab || phase === "ordinary") {
+            for (const [request] of lookup.mock.calls)
+              expect.soft(request).not.toHaveProperty("requireUnique");
+          }
+          if (gitlab || phase === "ambiguous") {
+            expect.soft(saved.pr_number).toBeUndefined();
+            expect.soft(saved.artifact_state_reason).toBe(reason);
+            expect(result).toBeInstanceOf(Error);
+            expect(saved.artifact_state).toBe("remote_failed");
+            if (gitlab) {
+              expect(
+                api.mock.calls.filter(([call]) => call.endpoint.includes("/merge_requests?")),
+              ).toHaveLength(2);
+              expect(api.mock.calls.every(([call]) => (call.method ?? "GET") === "GET")).toBe(true);
+            } else {
+              expect(mocks.syncPrArtifacts).toHaveBeenCalledTimes(1);
+              expect(mocks.maybeAutoCommitTaskPrArtifacts).not.toHaveBeenCalled();
+            }
+          } else {
+            expect(result).toBe(0);
+            expect(saved.pr_number).toBe(6947);
+            expect(saved.artifact_state_reason).toBeUndefined();
+          }
+          return;
+        }
         if (phase.startsWith("uncertain"))
           common.existingMeta = {
             ...materialized.meta,
@@ -418,6 +524,7 @@ describe("exact provider write boundary", () => {
         expect(create).toHaveBeenCalledTimes(phase.startsWith("uncertain") ? 0 : 1);
         expect(outcome).toBeInstanceOf(Error);
       } finally {
+        vi.unstubAllEnvs();
         vi.restoreAllMocks();
         await rm(root, { recursive: true, force: true });
       }

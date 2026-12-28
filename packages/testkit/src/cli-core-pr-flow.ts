@@ -14,7 +14,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import type { ResolvedProject } from "@agentplaneorg/core/project";
 import { defaultConfig } from "@agentplaneorg/core/config";
 import { extractTaskSuffix, validateCommitSubject } from "@agentplaneorg/core/commit";
@@ -75,18 +75,33 @@ async function setConcreteVerifySteps(root: string, taskId: string): Promise<voi
   ]);
 }
 
+const quote = (arg: string) => `'${arg.replaceAll("'", "'\"'\"'")}'`;
+
 async function configurePushableOrigin(root: string): Promise<string> {
   const execFileAsync = promisify(execFile);
-  const publishRemotePath = await mkdtemp(
-    path.join(os.tmpdir(), "agentplane-pr-open-origin-push-"),
+  const publishRemotePath = await mkTempDir();
+  const options = { cwd: root, env: cleanGitEnv() };
+  await execFileAsync("git", ["init", "--bare", publishRemotePath], options);
+  const { stdout } = await execFileAsync("git", ["remote", "get-url", "origin"], options);
+  const windows = process.platform === "win32";
+  const location = await execFileAsync(windows ? "where" : "which", ["git"], options);
+  const git = location.stdout.trim().split(/\r?\n/u)[0]!;
+  // Keep the hosted identity intact. Route only Git transport to the bare fixture.
+  const bin = await mkTempDir();
+  const launcher = path.join(bin, windows ? "git.cmd" : "git");
+  const rule = `url.${publishRemotePath}.insteadOf=${stdout.trim()}`;
+  await writeFile(
+    launcher,
+    windows
+      ? `@echo off\r\nfor %%c in (push fetch ls-remote) do if "%1"=="%%c" goto transport\r\n"${git}" %*\r\nexit /b %errorlevel%\r\n:transport\r\n"${git}" -c "${rule}" %*\r\n`
+      : `#!/bin/sh\ncase "$1" in push|fetch|ls-remote) set -- -c ${quote(rule)} "$@" ;; esac\nexec ${quote(git)} "$@"\n`,
   );
-  await execFileAsync("git", ["init", "--bare", publishRemotePath], {
-    cwd: root,
-    env: cleanGitEnv(),
-  });
-  await execFileAsync("git", ["remote", "set-url", "--push", "origin", publishRemotePath], {
-    cwd: root,
-    env: cleanGitEnv(),
+  if (!windows) await chmod(launcher, 0o755);
+  const previous = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${previous ?? ""}`;
+  onTestFinished(() => {
+    if (previous === undefined) delete process.env.PATH;
+    else process.env.PATH = previous;
   });
   return publishRemotePath;
 }
