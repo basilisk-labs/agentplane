@@ -44,3 +44,20 @@ agentplane task run <task-id>
 - MUST stop and request re-approval if release scope/tag/version changes.
 
 <!-- /ap:fragment -->
+
+<!-- ap:fragment id="policy.workflow.release.workflow.post.release.cleanup" slot="workflow" mutability="replaceable" -->
+
+## Post-release cleanup
+
+After publication and verified rollout, the release owner must inventory release-only temporary
+files, scratch clones and worktrees, build and cache copies, and obsolete local and remote release
+branches.
+
+Remove only items confirmed unused. Remove branches only after confirming they were safely merged
+or superseded. Preserve unique refs and commits, authoritative releases and tags, receipts, hashes,
+reproduction and rollback evidence, user and shared files, and active work. Obtain any required
+deletion authorization separately from publication approval. Leave uncertain or unauthorized items pending.
+
+Verify the resulting refs and storage usage. Record what was removed, what remains pending, and why.
+
+<!-- /ap:fragment -->
