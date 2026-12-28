@@ -22,7 +22,6 @@ risk_flags:
   - "network"
   - "credentials"
   - "external_system"
-blueprint_request: "release.strict"
 verify:
   - "bun run bench:agent-efficiency:check"
   - "bun run bench:agent-efficiency:replay:check"
@@ -49,7 +48,6 @@ quality_review:
   updated_by: "EVALUATOR"
   note: "EVALUATOR returned pass with 4 typed finding(s)."
   evaluated_sha: "b0f5f5dc961455109b187b605b7d753e9b3266e2"
-  blueprint_digest: "0ed189bbde8e28a6717a705c84b96f4f99c526db0386072d4b664c8114696afd"
   evidence_refs:
     - ".agentplane/tasks/202609121424-4BC7B3/quality/20260913-223237193-recovery-context/evaluator-work-order.json"
     - ".agentplane/tasks/202609121424-4BC7B3/quality/20260913-223237193-recovery-context/quality-report.json"
@@ -71,6 +69,7 @@ quality_review:
     - "Supervisor evidence records all 11 declared checks as passed, including bun run ci:local:full, package checks, release-critical tests, efficiency checks, documentation checks, and git diff --check."
     - "The implementation evidence records a clean repository after commit and no agentplane-roadmap-r2 path in the implementation commit."
     - "Residual risk: A future M01 campaign needs a new preregistered identity because the launcher and oracle bytes changed after the immutable v1 and v2 campaigns."
+  blueprint_digest: "0ed189bbde8e28a6717a705c84b96f4f99c526db0386072d4b664c8114696afd"
 token_usage:
   agent_runs: 15
   cached_input_observed_agent_runs: 0
@@ -790,8 +789,8 @@ events:
     note: "Verified: pre-merge closure packet is ready for the task PR."
     commit: "9c6dd3f23efedad8c8b648a3ad8770d75a4cd21b"
 doc_version: 3
-doc_updated_at: "2026-09-13T22:34:04.542Z"
-doc_updated_by: "CODER"
+doc_updated_at: "2026-12-28T08:10:06.493Z"
+doc_updated_by: "DEUS"
 description: "Source contract: agentplane-roadmap-r2 cards ST-18, ST-19, and ST-20. Build the exact clean installed candidate and run the frozen direct, branch, recovery, old-record, required PLANNER, and required EVALUATOR corpus. Then, under the user-approved spend and sandbox authority, execute the preregistered M01 paired pilot with complete all-attempt raw evidence and expand only by its fixed uncertainty rule; report NOT ESTABLISHED when coverage is insufficient. Record exact product and target SHAs separately. Finally document only observed 0.7.9 behavior and measurements and the 0.7.10 through 0.7.14 boundary. Do not weaken golden outcomes, disable Blueprint writers, omit required stages, rerun until green, or claim unsupported efficiency. Preserve I01-I12 and C01-C08. The roadmap directory is source-only and must never be committed. Required checks: package tarball check, local install smoke, release critical suite, benchmark check and replay check, documentation bootstrap and onboarding checks, plus exact evidence review."
 sections:
   Summary: |-
@@ -1263,6 +1262,27 @@ sections:
     - repeat_stop_condition: after any non-zero exit or completed mutation, recompute task next-action before a second step
     - risks: none
 
+    <!-- BEGIN HOSTED PUBLISH EVIDENCE -->
+    ### Hosted publish
+
+    - State: ok
+    - Note: Hosted publish confirmed for v0.7.14.
+    - Details:
+      - release_sha: 2708dcd3c730438eed97122bd93b90b6823cffc2
+      - version: 0.7.14
+      - tag: v0.7.14
+      - @agentplaneorg/core: preexisting
+      - @agentplaneorg/recipes: preexisting
+      - agentplane: preexisting
+      - npm_smoke: pass
+      - github_release: created
+      - release_url: https://github.com/basilisk-labs/agentplane/releases/tag/v0.7.14
+      - ghcr: published
+      - publish_run: https://github.com/basilisk-labs/agentplane/actions/runs/52247737362
+      - external_homebrew: published | basilisk-labs/homebrew-tap | 23e7ba3e5729caabfa26a6a2cc160c2d23768f69 | https://github.com/basilisk-labs/homebrew-tap/pull/58
+      - external_scoop: published | basilisk-labs/scoop-bucket | 857d2b812280ac65691d00e19e2a2bc266f190f6 | https://github.com/basilisk-labs/scoop-bucket/pull/56
+      - external_setup-agentplane: published | basilisk-labs/setup-agentplane | 96aa70be368bd440b1c325f4c20eaad6fc24c61d | https://github.com/basilisk-labs/setup-agentplane/pull/56
+    <!-- END HOSTED PUBLISH EVIDENCE -->
     <!-- END VERIFICATION RESULTS -->
   Rollback Plan: |-
     - Revert task-related commit(s).
@@ -2017,10 +2037,7 @@ extensions:
           required: true
       captured_at: "2026-09-12T14:24:52.881Z"
       constraints: []
-      request: |-
-        Qualify and document the 0.7.9 stabilization candidate for ST-18 through ST-20
-
-        Source contract: agentplane-roadmap-r2 cards ST-18, ST-19, and ST-20. Build the exact clean installed candidate and run the frozen direct, branch, recovery, old-record, required PLANNER, and required EVALUATOR corpus. Then, under the user-approved spend and sandbox authority, execute the preregistered M01 paired pilot with complete all-attempt raw evidence and expand only by its fixed uncertainty rule; report NOT ESTABLISHED when coverage is insufficient. Record exact product and target SHAs separately. Finally document only observed 0.7.9 behavior and measurements and the 0.7.10 through 0.7.14 boundary. Do not weaken golden outcomes, disable Blueprint writers, omit required stages, rerun until green, or claim unsupported efficiency. Preserve I01-I12 and C01-C08. The roadmap directory is source-only and must never be committed. Required checks: package tarball check, local install smoke, release critical suite, benchmark check and replay check, documentation bootstrap and onboarding checks, plus exact evidence review.
+      request: "Qualify and document the 0.7.9 stabilization candidate for ST-18 through ST-20\n\nSource contract: agentplane-roadmap-r2 cards ST-18, ST-19, and ST-20. Build the exact clean installed candidate and run the frozen direct, branch, recovery, old-record, required PLANNER, and required EVALUATOR corpus. Then, under the user-approved spend and sandbox authority, execute the preregistered M01 paired pilot with complete all-attempt raw evidence and expand only by its fixed uncertainty rule; report NOT ESTABLISHED when coverage is insufficient. Record exact product and target SHAs separately. Finally document only observed 0.7.9 behavior and measurements and the 0.7.10 through 0.7.14 boundary. Do not weaken golden outcomes, disable Blueprint writers, omit required stages, rerun until green, or claim unsupported efficiency. Preserve I01-I12 and C01-C08. The roadmap directory is source-only and must never be committed. Required checks: package tarball check, local install smoke, release critical suite, benchmark check and replay check, documentation bootstrap and onboarding checks, plus exact evidence review."
       task_id: "202609121424-4BC7B3"
     lifecycle: "COMPLETED"
     plan_amendments: []
@@ -4557,6 +4574,7 @@ extensions:
     start_head_sha: "58dbda0d5f88c8a83802c5aee3a9380d001dd4b2"
     version: 1
 id_source: "generated"
+blueprint_request: "release.strict"
 ---
 ## Summary
 
@@ -5037,6 +5055,27 @@ DecisionContextRef:
 - repeat_stop_condition: after any non-zero exit or completed mutation, recompute task next-action before a second step
 - risks: none
 
+<!-- BEGIN HOSTED PUBLISH EVIDENCE -->
+### Hosted publish
+
+- State: ok
+- Note: Hosted publish confirmed for v0.7.14.
+- Details:
+  - release_sha: 2708dcd3c730438eed97122bd93b90b6823cffc2
+  - version: 0.7.14
+  - tag: v0.7.14
+  - @agentplaneorg/core: preexisting
+  - @agentplaneorg/recipes: preexisting
+  - agentplane: preexisting
+  - npm_smoke: pass
+  - github_release: created
+  - release_url: https://github.com/basilisk-labs/agentplane/releases/tag/v0.7.14
+  - ghcr: published
+  - publish_run: https://github.com/basilisk-labs/agentplane/actions/runs/52247737362
+  - external_homebrew: published | basilisk-labs/homebrew-tap | 23e7ba3e5729caabfa26a6a2cc160c2d23768f69 | https://github.com/basilisk-labs/homebrew-tap/pull/58
+  - external_scoop: published | basilisk-labs/scoop-bucket | 857d2b812280ac65691d00e19e2a2bc266f190f6 | https://github.com/basilisk-labs/scoop-bucket/pull/56
+  - external_setup-agentplane: published | basilisk-labs/setup-agentplane | 96aa70be368bd440b1c325f4c20eaad6fc24c61d | https://github.com/basilisk-labs/setup-agentplane/pull/56
+<!-- END HOSTED PUBLISH EVIDENCE -->
 <!-- END VERIFICATION RESULTS -->
 
 ## Rollback Plan
