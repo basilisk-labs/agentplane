@@ -4563,9 +4563,9 @@
     "from_version": "0.6.24",
     "section": "package_manifests",
     "source_task": "202608082119-P6SHBN",
-    "surface_sha256": "2fd68212a1dc77c5b1b85e068df2fce94d34057aa0c29ad67b179065eef93f29",
-    "to_sha256": "38977aa284a77c8c959bb14f57e0e22ae409db815f2490a4b421f03505a0fefa",
-    "to_version": "0.7.14"
+    "surface_sha256": "83150924b60e188d3162153f264f74f497d3ac21581570b64ae16b578693f2e8",
+    "to_sha256": "8d304738c7ad6ab0f46671e941b78132641a6a7194581eecb97fafee5674506b",
+    "to_version": "0.7.15-beta.1"
   },
   "review": {
     "conditions": [
