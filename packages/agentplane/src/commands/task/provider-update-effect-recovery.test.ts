@@ -24,7 +24,10 @@ import { writeFile, readFile, rm, mkdir, readdir } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createSupervisorExecutionEpisodeJournal } from "@agentplaneorg/core/schemas";
+import {
+  createSupervisorExecutionEpisodeJournal,
+  digestSupervisorEpisodeValue,
+} from "@agentplaneorg/core/schemas";
 import { commitAll, writeConfig } from "@agentplane/testkit";
 import { makeTaskBackendDouble } from "@agentplane/testkit/task";
 import { defaultConfig } from "@agentplaneorg/core/config";
@@ -47,12 +50,7 @@ import { resolveExplicitExecutionContract } from "./execution-contract-intake.js
 const mocks = vi.hoisted(() => ({
   atomicWrite: vi.fn<typeof CoreFs.atomicWriteFile>(),
   acquire: vi.fn<typeof NativeLease.tryAcquireSupervisorExecutionLease>(),
-  retainProof: vi
-    .fn<typeof UpdateProof.retainProviderUpdateVerificationProof>()
-    .mockImplementation(
-      (opts: Parameters<typeof UpdateProof.retainProviderUpdateVerificationProof>[0]) =>
-        Promise.resolve(opts.completion),
-    ),
+  retainProof: vi.fn<typeof UpdateProof.retainProviderUpdateVerificationProof>(),
   observe: vi.fn(),
   compare: vi.fn(),
   glab: vi.fn<(call: GlabRecoveryCall) => unknown>(),
@@ -117,10 +115,7 @@ async function resetNativeMocks() {
   );
   mocks.atomicWrite.mockReset().mockImplementation(core.atomicWriteFile);
   mocks.acquire.mockReset().mockImplementation(lease.tryAcquireSupervisorExecutionLease);
-  mocks.retainProof.mockImplementation(
-    (opts: Parameters<typeof UpdateProof.retainProviderUpdateVerificationProof>[0]) =>
-      Promise.resolve(opts.completion),
-  );
+  mocks.retainProof.mockImplementation(({ completion }) => Promise.resolve(completion));
 }
 
 describe.each([
@@ -680,20 +675,34 @@ describe("interrupted provider update recovery", () => {
 
   it("rejects an unrelated hosted descendant with the same old base", async () => {
     const f = await fixture();
-    mocks.compare.mockImplementation((_root: string, args: string[]) => {
-      if (args[0]!.includes("/git/commits/"))
-        return Promise.resolve({
-          sha: observedHead,
-          parents: [{ sha: originalHead }, { sha: "f".repeat(40) }],
-        });
-      const [older] = args[0]!.split("/compare/")[1]!.split("...");
-      return Promise.resolve({
-        status: "ahead",
-        base_commit: { sha: older },
-        merge_base_commit: { sha: older },
-      });
+    mocks.compare.mockResolvedValueOnce({
+      sha: observedHead,
+      parents: [{ sha: originalHead }, { sha: "f".repeat(40) }],
     });
     await expect(f.invoke()).rejects.toThrow("exact original-head/base merge commit");
+  });
+
+  it("keeps the intent stopped when main advances before the GitHub merge", async () => {
+    const f = await fixture(updateRef, true, true);
+    git(f.root, "checkout", "-B", branch, f.input.original_head_sha);
+    git(f.root, "merge", "--no-ff", "main", "-m", "provider update");
+    const sha = git(f.root, "rev-parse", "HEAD");
+    expect(git(f.root, "rev-parse", "HEAD^2^")).toBe(f.input.original_base_sha);
+    const { pr } = (await mocks.observe()) as { pr: Record<string, unknown> };
+    mocks.observe.mockResolvedValue({ state: "found", pr: { ...pr, headSha: sha } });
+    const parents = git(f.root, "show", "-s", "--format=%P", sha).split(" ");
+    expect(parents).toEqual([f.input.original_head_sha, f.currentBase]);
+    mocks.compare.mockResolvedValueOnce({ sha, parents: parents.map((sha) => ({ sha })) });
+    const content = "PR 42 head " + sha;
+    const evidence = [
+      { ref: "hosted-pr-observation", content, digest: digestSupervisorEpisodeValue(content) },
+    ];
+    const before = await readFile(f.journalPath, "utf8");
+    await expect(f.invoke({ observed_head_sha: sha, evidence })).rejects.toThrow(
+      "exact original-head/base merge commit",
+    );
+    expect(await readFile(f.journalPath, "utf8")).toBe(before);
+    expect(mocks.retainProof).not.toHaveBeenCalled();
   });
 
   it("rejects operator evidence with a mismatched digest", async () => {
@@ -771,17 +780,9 @@ describe("interrupted provider update recovery", () => {
       await f.invoke();
       const inherited = await actual.inheritedProviderUpdatePaths(evidence);
       expect(inherited).toEqual(["foreign.ts"]);
-      if (advanceBase)
-        expect(() =>
-          execFileSync(
-            "git",
-            ["merge-base", "--is-ancestor", f.currentBase, f.input.observed_head_sha],
-            {
-              cwd: f.root,
-              stdio: "ignore",
-            },
-          ),
-        ).toThrow();
+      expect(git(f.root, "merge-base", f.currentBase, f.input.observed_head_sha)).toBe(
+        f.input.original_base_sha,
+      );
       expect(mocks.compare.mock.calls.every((call) => !(call[1] as string[]).includes("-X"))).toBe(
         true,
       );
