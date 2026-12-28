@@ -41,6 +41,8 @@ jobs:
       - name: Checkout current workflow runtime
         uses: actions/checkout@v7
         with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
           path: .agentplane/.release/runtime
       - uses: oven-sh/setup-bun@v2
         with:
@@ -79,7 +81,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          node scripts/generate-release-distribution.mjs \
+          node .agentplane/.release/runtime/scripts/generate-release-distribution.mjs \
             --out .agentplane/.release/publish/distribution \
             --version "${{ steps.release.outputs.version }}" \
             --tag "$RELEASE_TAG" \
@@ -110,6 +112,8 @@ jobs:
             throw new Error(`release manifest sha mismatch: ${manifest.sha} !== ${process.env.RELEASE_SHA}`);
           }
           EOF
+      - name: Verify published CLI before rendering or uploading
+        run: node .agentplane/.release/runtime/scripts/generate-release-distribution.mjs --verify-published
       - name: Render module artifacts
         if: contains(fromJSON('["homebrew","scoop","setup-agentplane","external","all"]'), github.event.inputs.module)
         shell: bash

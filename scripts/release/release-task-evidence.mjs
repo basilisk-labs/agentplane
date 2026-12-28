@@ -118,42 +118,65 @@ function escapeRegExp(value) {
   return String(value).replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
 
-async function resolveReleaseTaskIdsFromRegistry(manifest) {
-  const version = String(manifest.version ?? "").trim();
-  if (!version) return [];
-  const versionPattern = new RegExp(
-    `(^|[^0-9A-Za-z])v?${escapeRegExp(version)}($|[^0-9A-Za-z])`,
-    "iu",
-  );
-  const tasksDir = path.join(process.cwd(), ".agentplane", "tasks");
-  const entries = await readdir(tasksDir, { withFileTypes: true }).catch(() => []);
-  const taskIds = [];
+function releaseTaskMatch(task, version) {
+  if (!version || task.status !== "DONE") return null;
+  const tags = Array.isArray(task.tags) ? task.tags : [];
+  const marked = task.task_kind === "release" || task.mutation_scope === "release";
+  // Older tasks may have only a release tag. Never infer ownership from prose.
+  const legacy = !task.task_kind && !task.mutation_scope && tags.includes("release");
+  if (!marked && !legacy) return null;
 
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const readmePath = path.join(tasksDir, entry.name, "README.md");
-    let frontmatter;
-    try {
-      frontmatter = parseTaskReadme(await readFile(readmePath, "utf8")).frontmatter;
-    } catch {
-      continue;
+  const versionTags = tags.filter((tag) => /^(?:release-|patch-)?v?\d+\.\d+\.\d+/iu.test(tag));
+  const versions = new Set();
+  for (const ref of [task.title, ...versionTags]) {
+    for (const match of String(ref).matchAll(/(?:^|[^\w.])v?(\d+\.\d+\.\d+[\w.+-]*)/giu)) {
+      versions.add(match[1].replace(/\.$/u, ""));
     }
-    if (String(frontmatter.status ?? "").toUpperCase() !== "DONE") continue;
-    const tags = Array.isArray(frontmatter.tags)
-      ? frontmatter.tags.map((tag) => String(tag).trim()).filter(Boolean)
-      : [];
-    const releaseMarked =
-      String(frontmatter.task_kind ?? "").toLowerCase() === "release" ||
-      String(frontmatter.mutation_scope ?? "").toLowerCase() === "release";
-    if (!releaseMarked) continue;
-    const releaseRefs = [frontmatter.title, frontmatter.description, ...tags]
-      .map((value) => String(value ?? "").trim())
-      .filter(Boolean);
-    if (!releaseRefs.some((value) => versionPattern.test(value))) continue;
-    taskIds.push(String(frontmatter.id ?? entry.name).trim());
   }
+  if (versions.size === 0) return legacy ? "legacy" : "unversioned";
+  if (versions.size !== 1 || !versions.has(version)) return null;
+  return marked ? "exact" : "legacy";
+}
 
-  return [...new Set(taskIds.filter(Boolean))];
+async function resolveReleaseTaskIds(manifest) {
+  const { sha, version, tag } = manifest;
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(sha) || !version || tag !== `v${version}`) {
+    throw new Error("Invalid publish-result release identity.");
+  }
+  const touched = await resolveReleaseTaskIdsFromCommit(sha);
+  const sole = touched.length === 1 ? touched[0] : null;
+  // apply runs on a newer base. Resolve the registry at publication, not at HEAD.
+  const paths = await git([
+    "grep",
+    "-l",
+    "-F",
+    "-e",
+    version,
+    ...(sole ? ["-e", sole] : []),
+    sha,
+    "--",
+    ".agentplane/tasks/*/README.md",
+  ]).catch((error) => {
+    if (error.code === 1) return "";
+    throw error;
+  });
+  const matches = [];
+  for (const ref of paths.split("\n").filter(Boolean)) {
+    const id = path.basename(path.dirname(ref));
+    const { frontmatter } = parseTaskReadme(await git(["show", ref]));
+    if (frontmatter.id !== id) continue;
+    const match = releaseTaskMatch(frontmatter, version);
+    if (match === "exact") matches.push(id);
+    if (id !== sole) continue;
+    if (match === "legacy") matches.push(id);
+    if (match === "unversioned") {
+      const subject = await git(["show", "-s", "--format=%s", sha]);
+      const suffix = id.split("-").at(-1);
+      if (subject.split(/\s+/u).some((part) => part === id || part === suffix)) matches.push(id);
+    }
+  }
+  const direct = matches.filter((id) => touched.includes(id));
+  return direct.length > 0 ? direct : matches;
 }
 
 function buildPrepareOutcome({
@@ -371,7 +394,7 @@ async function runPrepare(argv) {
   const taskCloseBranchPrefix =
     args.taskCloseBranchPrefix ?? (await readConfiguredTaskCloseBranchPrefix()) ?? "task-close";
   const manifest = await readPublishResult(args.publishResultPath);
-  if (!manifest.success) {
+  if (manifest.success !== true) {
     return buildPrepareOutcome({
       actionable: false,
       reason: `publish-result is not successful (reason=${manifest.reasonCode})`,
@@ -382,73 +405,24 @@ async function runPrepare(argv) {
       taskCloseBranchPrefix,
     });
   }
-  const registryTaskIds = await resolveReleaseTaskIdsFromRegistry(manifest);
-  const commitTaskIds = await resolveReleaseTaskIdsFromCommit(args.releaseSha);
-  const registryTaskIdSet = new Set(registryTaskIds);
-  const exactReleaseTaskIds = commitTaskIds.filter((taskId) => registryTaskIdSet.has(taskId));
-  if (exactReleaseTaskIds.length === 1) {
-    return buildPrepareOutcome({
-      actionable: true,
-      reason: null,
-      manifest,
-      releaseSha: args.releaseSha,
-      baseRef: args.baseRef,
-      repo: args.repo,
-      taskId: exactReleaseTaskIds[0],
-      taskCloseBranchPrefix,
-    });
-  }
+  if (args.releaseSha !== manifest.sha)
+    throw new Error("Release SHA does not match publish-result.");
+  const registryTaskIds = await resolveReleaseTaskIds(manifest);
+  const taskId = registryTaskIds.length === 1 ? registryTaskIds[0] : null;
+  let reason = null;
   if (registryTaskIds.length > 1) {
-    return buildPrepareOutcome({
-      actionable: false,
-      reason: `multiple DONE release tasks match ${manifest.tag}: ${registryTaskIds.join(", ")}`,
-      manifest,
-      releaseSha: args.releaseSha,
-      baseRef: args.baseRef,
-      repo: args.repo,
-      taskCloseBranchPrefix,
-    });
-  }
-  if (registryTaskIds.length === 1) {
-    return buildPrepareOutcome({
-      actionable: true,
-      reason: null,
-      manifest,
-      releaseSha: args.releaseSha,
-      baseRef: args.baseRef,
-      repo: args.repo,
-      taskId: registryTaskIds[0],
-      taskCloseBranchPrefix,
-    });
-  }
-  if (commitTaskIds.length === 0) {
-    return buildPrepareOutcome({
-      actionable: false,
-      reason: `release commit ${args.releaseSha} does not touch a tracked task README`,
-      manifest,
-      releaseSha: args.releaseSha,
-      baseRef: args.baseRef,
-      repo: args.repo,
-    });
-  }
-  if (commitTaskIds.length > 1) {
-    return buildPrepareOutcome({
-      actionable: false,
-      reason: `release commit ${args.releaseSha} touches multiple task READMEs: ${commitTaskIds.join(", ")}`,
-      manifest,
-      releaseSha: args.releaseSha,
-      baseRef: args.baseRef,
-      repo: args.repo,
-    });
+    reason = `multiple DONE release tasks match ${manifest.tag}: ${registryTaskIds.join(", ")}`;
+  } else if (!taskId) {
+    reason = `no matching DONE release task for ${manifest.tag}; publish-result remains authoritative`;
   }
   return buildPrepareOutcome({
-    actionable: true,
-    reason: null,
+    actionable: Boolean(taskId),
+    reason,
     manifest,
     releaseSha: args.releaseSha,
     baseRef: args.baseRef,
     repo: args.repo,
-    taskId: commitTaskIds[0],
+    taskId,
     taskCloseBranchPrefix,
   });
 }
@@ -533,14 +507,24 @@ async function runApply(argv) {
   const args = parseApplyArgs(argv);
   if (!args) return null;
   const manifest = await readPublishResult(args.publishResultPath);
-  if (!manifest.success) {
+  if (manifest.success !== true) {
     throw new Error(`publish-result is not successful (reason=${manifest.reasonCode})`);
+  }
+  const matches = await resolveReleaseTaskIds(manifest);
+  if (matches.length !== 1 || matches[0] !== args.taskId) {
+    throw new Error(
+      `Task ${args.taskId} does not match release ${manifest.tag} at ${manifest.sha}.`,
+    );
   }
   const readmePath = taskReadmePath(path.join(process.cwd(), ".agentplane", "tasks"), args.taskId);
   const original = await readFile(readmePath, "utf8");
   const parsed = parseTaskReadme(original);
   if (String(parsed.frontmatter.id ?? "") !== args.taskId) {
     throw new Error(`Task README id mismatch at ${readmePath}`);
+  }
+
+  if (!releaseTaskMatch(parsed.frontmatter, manifest.version)) {
+    throw new Error(`Task ${args.taskId} does not match release ${manifest.tag}.`);
   }
 
   const currentSections = taskDocToSectionMap(taskReadmeDocBody(parsed.frontmatter, parsed.body));
@@ -647,7 +631,10 @@ async function main() {
     const payload = await runPrepare(rest);
     if (!payload) return;
     process.stdout.write(`${JSON.stringify(payload)}\n`);
-    if (!payload.actionable) process.exitCode = 1;
+    if (!payload.actionable) {
+      process.stderr.write(`${payload.reason}\n`);
+      process.exitCode = 1;
+    }
     return;
   }
   if (command === "apply") {

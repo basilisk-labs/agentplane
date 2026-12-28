@@ -15,9 +15,9 @@ function boundedInteger(name, fallback, { min, max }) {
   return value;
 }
 
-// npm can acknowledge a publish while the tarball is still being processed. Allow up to two
-// minutes by default while retaining explicit, bounded controls for tests and recovery runs.
-const MAX_ATTEMPTS = boundedInteger("AGENTPLANE_PUBLISH_SMOKE_ATTEMPTS", 24, {
+// All exact-version checks share one budget, including time spent inside npm.
+const READINESS_MS = 10 * 60_000;
+const MAX_ATTEMPTS = boundedInteger("AGENTPLANE_PUBLISH_SMOKE_ATTEMPTS", 120, {
   min: 1,
   max: 120,
 });
@@ -53,12 +53,14 @@ function parseSpecs(argv) {
   return specs;
 }
 
-function npmViewVersion(spec) {
+function npmViewVersion(spec, timeout) {
   return new Promise((resolve, reject) => {
     const child = spawn("npm", ["view", spec, "version"], {
       cwd: ROOT,
       stdio: ["ignore", "pipe", "pipe"],
       env: process.env,
+      timeout,
+      killSignal: "SIGKILL",
     });
     let stdout = "";
     let stderr = "";
@@ -69,45 +71,41 @@ function npmViewVersion(spec) {
       stderr += String(chunk);
     });
     child.on("error", reject);
-    child.on("exit", (code) => {
+    child.on("close", (code, signal) => {
       if (code === 0) {
         resolve(stdout.trim());
+      } else if (
+        !signal &&
+        /^(?:npm (?:error|ERR!) code E404|package is being processed)\s*$/imu.test(stderr)
+      ) {
+        resolve(null);
       } else {
-        reject(
-          new Error(stderr.trim() || `npm view failed for ${spec} (exit ${code ?? "unknown"})`),
-        );
+        reject(new Error(stderr.trim() || `npm view failed for ${spec} (${signal ?? code})`));
       }
     });
   });
 }
 
-async function assertPublished(name, version) {
+async function assertPublished(name, version, deadline) {
   const spec = `${name}@${version}`;
-  let lastError = null;
-
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-    try {
-      const reported = await npmViewVersion(spec);
-      if (reported === version) {
-        process.stdout.write(`ok: ${spec} is visible in npm registry\n`);
-        return;
-      }
-      lastError = new Error(`npm returned version '${reported}' for ${spec}`);
-    } catch (error) {
-      lastError = error;
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) break;
+    const reported = await npmViewVersion(spec, remaining);
+    if (performance.now() >= deadline) break;
+    if (reported !== null) {
+      if (reported !== version) throw new Error(`npm returned version '${reported}' for ${spec}`);
+      process.stdout.write(`ok: ${spec} is visible in npm registry\n`);
+      return;
     }
-
-    if (attempt < MAX_ATTEMPTS) {
-      process.stdout.write(
-        `retry ${attempt}/${MAX_ATTEMPTS}: ${spec} not visible yet; waiting ${DELAY_MS}ms\n`,
-      );
-      await sleep(DELAY_MS);
-    }
+    if (attempt === MAX_ATTEMPTS) break;
+    const delay = Math.min(DELAY_MS, Math.ceil(deadline - performance.now()));
+    process.stdout.write(
+      `retry ${attempt}/${MAX_ATTEMPTS}: ${spec} not visible yet; waiting ${delay}ms\n`,
+    );
+    await sleep(delay);
   }
-
-  throw new Error(
-    `publish smoke failed for ${spec}: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
-  );
+  throw new Error(`publish smoke failed for ${spec}: npm visibility limit reached`);
 }
 
 const main = defineCheck({
@@ -123,8 +121,9 @@ const main = defineCheck({
             await readPackageInfo(path.join(ROOT, "packages", "agentplane", "package.json")),
           ];
 
+    const deadline = performance.now() + READINESS_MS;
     for (const target of targets) {
-      await assertPublished(target.name, target.version);
+      await assertPublished(target.name, target.version, deadline);
     }
   },
 });

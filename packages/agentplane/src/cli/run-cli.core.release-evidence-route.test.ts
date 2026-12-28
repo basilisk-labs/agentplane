@@ -139,7 +139,7 @@ describe("release evidence route convergence", { timeout: 300_000 }, () => {
         "--owner",
         "CODER",
         "--tag",
-        "workflow",
+        "release",
         "--root",
         root,
       ]),
@@ -232,12 +232,15 @@ describe("release evidence route convergence", { timeout: 300_000 }, () => {
     expect(beforeEvidence.status).toBe("DONE");
     expect(beforeEvidence.quality_review?.state).toBe("pass");
 
+    const { stdout: releaseHead } = await execFileAsync("git", ["rev-parse", "HEAD"], {
+      cwd: root,
+    });
     const publishResultPath = path.join(root, "publish-result.json");
     await writeFile(
       publishResultPath,
       `${JSON.stringify({
         success: true,
-        sha: mergeSha,
+        sha: releaseHead.trim(),
         version: "0.7.3",
         tag: "v0.7.3",
         packages: {
