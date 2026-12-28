@@ -8,15 +8,10 @@ import { CliError } from "../../shared/errors.js";
 import { assertHookRunnerReady } from "../shared/hook-shim-template.js";
 import path from "node:path";
 import { lstat } from "node:fs/promises";
-import { parseTaskIdFromBranch } from "@agentplaneorg/core/git";
-import { runProcess } from "@agentplaneorg/core/process";
 import { taskKernel as k } from "@agentplaneorg/core/tasks";
 
 import type { AgentWorkOrderV2 } from "@agentplaneorg/core/schemas";
-import {
-  readStableRegularTextNoFollow,
-  writeNewStableRegularFileNoFollow,
-} from "../../shared/stable-file.js";
+import { writeNewStableRegularFileNoFollow } from "../../shared/stable-file.js";
 import { cmdCommit } from "../guard/impl/commit.js";
 import type { CommandContext } from "../shared/task-backend.js";
 import { loadTaskFromContext } from "../shared/task-backend.js";
@@ -26,9 +21,8 @@ import {
   readDirectRepositoryStatus,
   readDirectTaskHead,
   type DirectImplementationEvidence,
-  type DirectRepositoryStatus,
 } from "./direct-task-finalization.js";
-import { pathFromStatusLine } from "./external-agent-implementation-finalization.js";
+import { pathFromStatusLine } from "./git-status-path.js";
 import {
   readCommitIntent,
   readFollowupCommitIntent,
@@ -47,84 +41,19 @@ export type {
   KernelRepositoryEvidence,
 } from "./kernel-repository-types.js";
 
-async function gitValue(command: CommandContext, args: string[], label: string, empty = false) {
-  const result = await runProcess({
-    command: "git",
-    args,
-    cwd: command.resolvedProject.gitRoot,
-    reject: false,
-  });
-  const value = result.stdout.trim();
-  if (result.exitCode !== 0 || (!empty && !value))
-    throw new Error(`Canonical ${label} is unavailable`);
-  return value;
-}
-
-function taskArtifactPath(command: CommandContext, taskId: string, candidate: string): boolean {
-  const prefix = `${command.config.paths.workflow_dir}/${taskId}/`;
-  return candidate === prefix.slice(0, -1) || candidate.startsWith(prefix);
-}
-
-function nonTaskStatusLines(
-  command: CommandContext,
-  taskId: string,
-  status: DirectRepositoryStatus,
-): string[] {
-  return status.lines.filter((line) => {
-    const candidate = pathFromStatusLine(line);
-    return !candidate || !taskArtifactPath(command, taskId, candidate);
-  });
-}
-
-async function assertCanonicalCheckout(
-  command: CommandContext,
-  taskId: string,
-  branch: string,
-): Promise<void> {
-  const task = await loadTaskFromContext({ ctx: command, taskId });
-  if (task.execution_route?.repository_mode !== "branch_pr") return;
-  if (parseTaskIdFromBranch(command.config.branch.task_prefix, branch) !== taskId) {
-    throw new Error(
-      `Canonical branch_pr implementation requires the dedicated task worktree; observed ${branch}.`,
-    );
-  }
-}
-
-export async function captureKernelRepositoryBaseline(
-  command: CommandContext,
-  order: AgentWorkOrderV2,
-): Promise<KernelRepositoryBaseline> {
-  const [head, branch, tree, status] = await Promise.all([
-    readDirectTaskHead(command.resolvedProject.gitRoot),
-    gitValue(command, ["branch", "--show-current"], "branch"),
-    gitValue(command, ["rev-parse", "HEAD^{tree}"], "tree"),
-    readDirectRepositoryStatus(command.resolvedProject.gitRoot),
-  ]);
-  if (!head || !status) throw new Error("Canonical repository baseline is unavailable");
-  await assertCanonicalCheckout(command, order.task.id, branch);
-  return {
-    schema_version: 1,
-    kind: "canonical_repository_baseline",
-    task_id: order.task.id,
-    work_item_id: order.task.work_item_id!,
-    task_revision: order.task.revision ?? 0,
-    work_order_id: order.work_order_id,
-    checkout: command.resolvedProject.gitRoot,
-    branch,
-    head,
-    tree,
-    status,
-  };
-}
-
-async function readKernelRepositoryBaseline(directory: string): Promise<KernelRepositoryBaseline> {
-  return JSON.parse(
-    await readStableRegularTextNoFollow(
-      path.join(directory, "repository-baseline.json"),
-      "canonical repository baseline",
-    ),
-  ) as KernelRepositoryBaseline;
-}
+import {
+  assertDirectRestage,
+  assertNoSavedStagingConflict,
+  gitValue,
+  nonTaskStatusLines,
+  readKernelRepositoryBaseline,
+  repositoryBaseline,
+  taskArtifactPath,
+} from "./kernel-repository-baseline.js";
+export {
+  assertNoSavedStagingConflict,
+  captureKernelRepositoryBaseline,
+} from "./kernel-repository-baseline.js";
 
 function evidenceContents(
   baseline: KernelRepositoryBaseline,
@@ -230,8 +159,20 @@ export async function commitCanonicalImplementation(opts: {
   if (
     head === baseline.head &&
     [...baselineLines].some((line) => !currentLines.has(line) && !retainedIntentPath(line))
-  )
+  ) {
+    await assertNoSavedStagingConflict(
+      opts.command,
+      baseline,
+      repositoryBaseline(opts.command, opts.work_order, {
+        head,
+        branch,
+        status,
+        tree: await gitValue(opts.command, ["rev-parse", head + "^{tree}"], "tree"),
+      }),
+      "result",
+    );
     throw new Error("Canonical implementation changed its dirty baseline");
+  }
   const introduced = [...currentLines]
     .filter((line) => !baselineLines.has(line))
     .map((line) => pathFromStatusLine(line))
@@ -298,8 +239,7 @@ export async function commitCanonicalImplementation(opts: {
   const commitPaths = async (paths: readonly string[]) => {
     await assertHookRunnerReady(baseline.checkout);
     await assertQuarantineProof();
-    // Refresh stale staged bytes after a rejected hook. Git add cannot repeat an
-    // already staged deletion whose path is absent from both index and worktree.
+    // Git add cannot repeat a deletion absent from both the index and the worktree.
     const deleted = new Set(
       status.lines.filter((line) => line.startsWith("D ")).map(pathFromStatusLine),
     );
@@ -315,7 +255,10 @@ export async function commitCanonicalImplementation(opts: {
       }
       stagePaths.push(file);
     }
-    if (stagePaths.length > 0) await opts.command.git.stage(stagePaths);
+    if (stagePaths.length > 0) {
+      await assertDirectRestage(opts.command, baseline.task_id, stagePaths);
+      await opts.command.git.stage(stagePaths);
+    }
     await assertQuarantineProof();
     if (
       quarantinedBaseline.size > 0 &&
@@ -454,13 +397,31 @@ export async function commitCanonicalImplementation(opts: {
     ...new Set([...intent.changed_paths, ...(followup?.changed_paths ?? [])]),
   ].toSorted();
   await assertQuarantineProof(implementationCommit);
+  // Evidence normalization drops empty paths. Only an explicit direct checkout root denotes ".".
+  const writableRoots = opts.work_order.authority.writable_roots;
+  const task =
+    path.isAbsolute(baseline.checkout) &&
+    baseline.checkout === opts.command.resolvedProject.gitRoot &&
+    writableRoots.includes(baseline.checkout)
+      ? await loadTaskFromContext({ ctx: opts.command, taskId: baseline.task_id })
+      : null;
+  const evidenceRoots = roots.map((relative, index) =>
+    task?.execution_route?.repository_mode === "direct" &&
+    relative === "" &&
+    writableRoots[index] === baseline.checkout
+      ? "."
+      : relative,
+  );
   const prepared = await prepareDirectImplementationEvidence({
     command: opts.command,
     cwd: baseline.checkout,
     task_id: baseline.task_id,
     execution_base_commit: baseline.head,
     execution_baseline_status: baseline.status,
-    allowed_paths: [...roots, `${opts.command.config.paths.workflow_dir}/${baseline.task_id}`],
+    allowed_paths: [
+      ...evidenceRoots,
+      `${opts.command.config.paths.workflow_dir}/${baseline.task_id}`,
+    ],
     observed_changed_paths: intendedPaths,
   });
   if (prepared.status !== "ready") {

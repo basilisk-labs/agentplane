@@ -1,3 +1,4 @@
+import { verifyRetainedBaseline } from "./kernel-repository-baseline.js";
 import { scopeReplanInputs } from "./kernel-scope-replan-inputs.js";
 import {
   findReworkLineage,
@@ -537,11 +538,9 @@ export async function issueKernelExchange(
   const manifest = buildWorkOrderContextManifest(order, path.join(directory, "work-order.json"));
   await writeKernelArtifact(directory, WORK_ORDER_CONTEXT_FILENAME, manifest);
   if (order.canonical_binding?.phase === "implementation") {
-    await writeKernelArtifact(
-      directory,
-      "repository-baseline.json",
-      await captureKernelRepositoryBaseline(ctx, order),
-    );
+    const baseline = await captureKernelRepositoryBaseline(ctx, order);
+    if (!(await verifyRetainedBaseline(ctx, directory, baseline)))
+      await writeKernelArtifact(directory, "repository-baseline.json", baseline);
   }
   return {
     context_manifest: {

@@ -56,9 +56,17 @@ function decodeGitQuotedPath(raw: string): string {
   return Buffer.from(bytes).toString("utf8");
 }
 
-export function pathFromStatusLine(line: string): string {
+export function pathsFromStatusLine(line: string): string[] {
   const raw = line.length >= 4 ? line.slice(3).trim() : "";
   const separator = renameSeparator(raw);
-  const selected = separator >= 0 ? raw.slice(separator + 4).trim() : raw;
-  return decodeGitQuotedPath(selected).replaceAll("\\", "/");
+  if (separator < 0) return [decodeGitQuotedPath(raw)];
+  return [
+    decodeGitQuotedPath(raw.slice(separator + 4).trim()),
+    decodeGitQuotedPath(raw.slice(0, separator).trim()),
+  ];
+}
+
+export function pathFromStatusLine(line: string): string {
+  const selected = pathsFromStatusLine(line)[0]!;
+  return selected.replaceAll("\\", "/");
 }
