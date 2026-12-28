@@ -1,0 +1,19 @@
+name: Task Merge Signal
+run-name: >-
+  ${{ github.event.pull_request.merged && 'merged' || 'skip' }}
+  ${{ github.event.number }} ${{ github.event.pull_request.merge_commit_sha }}
+  ${{ github.event.pull_request.base.ref }}
+
+on:
+  pull_request:
+    types: [closed]
+    branches-ignore: [main]
+
+permissions: {}
+
+jobs:
+  signal:
+    if: github.event.pull_request.merged && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "Merge notification only"
