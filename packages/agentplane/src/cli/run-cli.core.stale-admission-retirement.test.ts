@@ -68,7 +68,12 @@ async function cli(root: string, args: string[]) {
     io.restore();
   }
 }
-async function fixture(received = false, custom = false, legacy = false) {
+async function fixture(
+  received = false,
+  custom = false,
+  legacy = false,
+  writableRoots?: (owner: string) => string[],
+) {
   const root = await mkGitRepoRootWithBranch("main");
   roots.push(root);
   execFileSync("git", ["commit", "--allow-empty", "-m", "fixture baseline"], { cwd: root });
@@ -132,7 +137,7 @@ async function fixture(received = false, custom = false, legacy = false) {
   wo.task.id = id;
   wo.task.revision = 2;
   wo.authority.mutation_scope = "code";
-  wo.authority.writable_roots = [path.join(owner, "source.ts")];
+  wo.authority.writable_roots = writableRoots?.(owner) ?? [path.join(owner, "source.ts")];
   wo.state_fingerprint = buildStateFingerprint({
     task_id: id,
     task_revision: 2,
@@ -340,6 +345,36 @@ async function fixture(received = false, custom = false, legacy = false) {
     late,
   };
 }
+
+it.each(["omitted", "."] as const)(
+  "retires checkout-wide authority for %s scope",
+  async (scope) => {
+    const f = await fixture(false, false, false, (owner) => [
+      scope === "omitted" ? owner : path.resolve(owner, scope),
+    ]);
+    const { request } = await previewStaleAdmissionRetirement(f.context);
+    expect(request.original_checkout).toBe(f.owner);
+    const result = await retireStaleAdmission({ context: f.context, request });
+    expect(result.kind).toBe("retired");
+  },
+);
+
+it.each(["empty", "parent", "sibling", "alias"] as const)(
+  "rejects %s writable roots without changing evidence",
+  async (kind) => {
+    const f = await fixture(false, false, false, (owner) => {
+      if (kind === "empty") return [];
+      if (kind === "parent") return [path.dirname(owner)];
+      if (kind === "alias") return [owner + path.sep + "."];
+      return [owner, owner + "-other"];
+    });
+    const before = await f.snapshot();
+    await expect(previewStaleAdmissionRetirement(f.context)).rejects.toThrow(
+      /original writable WorkOrder admission/u,
+    );
+    expect(await f.snapshot()).toEqual(before);
+  },
+);
 
 it.each([
   [false, false],

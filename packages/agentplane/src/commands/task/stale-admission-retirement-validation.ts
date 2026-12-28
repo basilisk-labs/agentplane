@@ -306,6 +306,7 @@ export async function observeStaleAdmission(
         ].includes(tool),
     ) ||
     authority.writable_roots.some((root) => {
+      if (root === exchange.checkout) return false;
       const relative = path.relative(exchange.checkout, root);
       return !relative || relative.startsWith("..") || path.isAbsolute(relative);
     })
