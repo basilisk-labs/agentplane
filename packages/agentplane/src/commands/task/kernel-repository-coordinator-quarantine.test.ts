@@ -9,7 +9,7 @@ import {
   taskKernel as k,
   withTaskCentricAggregate,
 } from "@agentplaneorg/core/tasks";
-import type { CommandContext } from "../shared/task-backend.js";
+import * as taskBackend from "../shared/task-backend.js";
 import { makeKernelRecord, readKernelRecord } from "../../adapters/task-backend/kernel-record.js";
 import { LocalTaskByteStore } from "../../backends/task-backend/local-task-byte-store.js";
 import {
@@ -301,7 +301,7 @@ async function fixture(
         ),
       invalidateStatus: vi.fn(),
     },
-  } as unknown as CommandContext;
+  } as unknown as taskBackend.CommandContext;
   const order = await buildKernelAgentWorkOrder({
     command,
     record,
@@ -337,7 +337,7 @@ async function fixture(
     workOrder: order,
   };
   const directory = await mkdtemp(path.join(repo.root, ".git/quarantine-exchange-"));
-  // Retain the same native baseline shape. Git and byte proof are real; only formal commit transport is isolated below.
+  vi.spyOn(taskBackend, "loadTaskFromContext").mockResolvedValue(primary as never);
   await writeFile(
     path.join(directory, "repository-baseline.json"),
     JSON.stringify({
