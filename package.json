@@ -185,7 +185,7 @@
     "eslint-plugin-promise": "^7.3.0",
     "eslint-plugin-unicorn": "^78.0.0",
     "globals": "^17.15.1",
-    "jscpd": "^5.4.1",
+    "jscpd": "^5.4.4",
     "knip": "^6.42.1",
     "lefthook": "^2.3.3",
     "prettier": "3.10.3",

@@ -6,7 +6,7 @@ import { parse as parseYaml } from "yaml";
 
 import { isRecord } from "../shared/guards.js";
 import { validateMaximumAssimilationCoverage } from "./coverage-validation.js";
-import { fileExists, parseJsonlLines, readText, toPosix } from "./context-utils.js";
+import { fileExists, parseJsonlLines, readText, rowSourceRefs, toPosix } from "./context-utils.js";
 import { validateMaximumAssimilationArtifacts } from "./maximum-assimilation-artifacts-validation.js";
 import {
   hasPathPrefix,
@@ -23,16 +23,6 @@ async function readJsonFile(filePath: string): Promise<Record<string, unknown> |
   } catch {
     return null;
   }
-}
-
-function rowSourceRefs(row: Record<string, unknown>): string[] {
-  const out: string[] = [];
-  if (typeof row.source_ref === "string" && row.source_ref.trim()) out.push(row.source_ref);
-  if (typeof row.source === "string" && row.source.trim()) out.push(row.source);
-  if (Array.isArray(row.source_refs)) {
-    out.push(...row.source_refs.filter((value): value is string => typeof value === "string"));
-  }
-  return out;
 }
 
 async function loadJsonlRows(filePath: string): Promise<Record<string, unknown>[]> {
