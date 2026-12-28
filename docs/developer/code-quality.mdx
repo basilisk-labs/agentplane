@@ -68,7 +68,7 @@ These run Prettier, ESLint, TypeScript, and tests only for the selected package.
 
 ### Local (git hooks)
 
-This repo installs `pre-commit` and `pre-push` hooks via `lefthook`. Hooks are a mandatory quality gate and must pass before commit or push:
+This repo installs `pre-commit`, `commit-msg`, and `pre-push` hooks via `lefthook`. Hooks are a mandatory quality gate and must pass before commit or push:
 
 ```bash
 pre-commit:
@@ -82,7 +82,9 @@ pre-push:
 - bun run test:full on release/tag pushes (or with `AGENTPLANE_HOOKS_RELEASE=1` / `AGENTPLANE_HOOKS_FULL=1`)
 ```
 
-Hooks are installed automatically on `bun install` (via the root `postinstall` script). If you ever need to reinstall them:
+The root `postinstall` sets up Lefthook in a fresh checkout. It skips shared or redirected hook directories. In the default directory it preserves existing hooks and reports an error if any required hook is missing, empty, non-executable on Unix, or a symlink it cannot verify. Presence does not establish freshness. Bun runs dependency scripts first. The version-specific patch disables only Lefthook’s automatic installer. When upgrading Lefthook, update its exact pin and patch together and test a fresh install without `CI`.
+
+Before retrying, back up the hooks and their `.old` files outside the hooks directory. Ask the hook owner to restore missing entries or repair permissions. Preserve AgentPlane shims and user hooks. For stale Lefthook scripts, compare against a clean checkout of the same revision. Only after confirming exclusive Lefthook ownership, move the verified generated scripts to the backup and reinstall:
 
 ```bash
 bun run hooks:install

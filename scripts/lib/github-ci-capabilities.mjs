@@ -38,6 +38,7 @@ const WORKFLOW_PATTERNS = [
 ];
 const CODEQL_ACTION_PATTERNS = [/^\.github\/(?:workflows|actions)\//u];
 const ROUTING_SENSITIVE_PATTERNS = [
+  /^patches\//u,
   ...WORKFLOW_PATTERNS,
   /^\.github\/path-filters\.yml$/u,
   /^scripts\/lib\/(?:local-ci-selection|test-route-registry)\.mjs$/u,

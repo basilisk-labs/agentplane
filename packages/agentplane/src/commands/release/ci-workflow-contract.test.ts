@@ -20,7 +20,15 @@ describe("Core CI workflow contract", () => {
 
     expect(workflow).toContain("node scripts/checks/plan-github-ci.mjs");
     expect(workflow).toContain("github.event.pull_request.head.sha");
-    expect(workflow).toContain("bun install --frozen-lockfile --ignore-scripts");
+    const contract = workflow.slice(
+      workflow.indexOf("  verify-contract:"),
+      workflow.indexOf("  verify-package-node-runtime:"),
+    );
+    expect(contract).toContain("runs-on: ubuntu-24.04");
+    expect(contract).toContain("run: bun install --frozen-lockfile --ignore-scripts");
+    expect(
+      contract.indexOf("run: node --test scripts/workflow/postinstall-hooks.test.mjs"),
+    ).toBeGreaterThan(contract.indexOf("run: bun install --frozen-lockfile --ignore-scripts"));
     expect(workflow).toContain("run: bun run bench:compatibility:candidate:check");
     for (const output of [
       "docs",
