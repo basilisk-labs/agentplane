@@ -562,10 +562,8 @@ function selectorsEqual(
   left: CanonicalKnowledgeSelector | null,
   right: CanonicalKnowledgeSelector | null,
 ): boolean {
-  return (
-    (left === null && right === null) ||
-    (left !== null && right !== null && left.key === right.key && left.value === right.value)
-  );
+  if (left === null) return right === null;
+  return left.key === right?.key && left.value === right.value;
 }
 
 function usesIndexDependentRetrieval(retrieval: KnowledgeRefRetrieval): boolean {

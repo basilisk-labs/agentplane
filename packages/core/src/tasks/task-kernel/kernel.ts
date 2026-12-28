@@ -205,7 +205,7 @@ function planMatches(
   revision: number,
   digest: Sha256Digest,
 ): plan is PlanRecord {
-  return plan !== null && plan.revision === revision && plan.digest === digest;
+  return plan?.revision === revision && plan.digest === digest;
 }
 
 function isApprovedBlockedPlanRejection(input: KernelInput): boolean {
@@ -1094,8 +1094,7 @@ function amendPlan(
     (material || scopeExpansions.length > 0) &&
     input.actor.kind === "USER" &&
     command.authority_delta_digest === scopeExpansionApprovalDigest &&
-    input.authority !== null &&
-    input.authority.work_item_id === null &&
+    input.authority?.work_item_id === null &&
     planAmendmentScopeRoots({
       current,
       amended: proposed,

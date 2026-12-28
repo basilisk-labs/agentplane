@@ -159,7 +159,7 @@ export function buildTaskArtifactRefreshCommitSubject(opts: {
 }): string {
   const suffix = sanitizeSubjectToken(extractTaskSuffix(opts.taskId), "TASK");
   const parsed = parseTaskSubjectTemplate(opts.baseSubject ?? "");
-  const canInherit = parsed !== null && parsed.suffix.toLowerCase() === suffix.toLowerCase();
+  const canInherit = parsed?.suffix.toLowerCase() === suffix.toLowerCase();
   const emoji = sanitizeSubjectToken(canInherit ? parsed.emoji : (opts.defaultEmoji ?? "🧩"), "🧩");
   const scope = sanitizeSubjectScope(
     canInherit ? parsed.scope : (opts.defaultScope ?? "task"),

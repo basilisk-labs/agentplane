@@ -243,8 +243,7 @@ async function readNativeStop(kernelRoot: string, record: KernelRecord, orderId:
   const originalPlan = [...record.aggregate.plan_history, record.aggregate.current_plan].find(
     (plan) =>
       plan !== null &&
-      implementationBinding !== null &&
-      plan.digest === implementationBinding.plan_digest &&
+      plan.digest === implementationBinding?.plan_digest &&
       plan.revision === implementationBinding.plan_revision,
   );
   const originalDefinition = originalPlan?.work_items.find(
