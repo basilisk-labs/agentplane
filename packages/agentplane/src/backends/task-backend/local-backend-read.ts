@@ -8,7 +8,11 @@ import {
   withTaskReadmeFrontmatterDefaults,
 } from "@agentplaneorg/core/schemas";
 
-import { readContainedStableTextNoFollow } from "../../shared/contained-stable-file.js";
+import {
+  readContainedStableTextNoFollow,
+  readContainedStableTextWithIdentityNoFollow,
+  type ContainedPathChainIdentity,
+} from "../../shared/contained-stable-file.js";
 import { isRecord } from "../../shared/guards.js";
 import type { StableFileIdentity } from "../../shared/stable-file.js";
 import {
@@ -42,8 +46,8 @@ async function readLocalTaskReadme(
   readmePath: string,
   label: string,
   expectedIdentity?: StableFileIdentity,
-): Promise<string> {
-  return await readContainedStableTextNoFollow({
+) {
+  return await readContainedStableTextWithIdentityNoFollow({
     repository_root: context.root,
     file_path: readmePath,
     label,
@@ -83,7 +87,11 @@ function taskDataFromParsedReadme(opts: {
 
 async function readRequiredTask(context: LocalBackendContext, taskId: string): Promise<TaskData> {
   const readmePath = taskReadmePath(context.root, taskId);
-  const text = await readLocalTaskReadme(context, readmePath, `task README ${taskId}`);
+  const { contents: text } = await readLocalTaskReadme(
+    context,
+    readmePath,
+    `task README ${taskId}`,
+  );
   const parsed = parseTaskReadme(text);
   return taskDataFromParsedReadme({
     taskId,
@@ -228,6 +236,7 @@ export async function listLocalTasks(
     writeProjection?: boolean;
     readProjectionCache?: boolean;
     strictRoot?: boolean;
+    observeSource?: (id: string, bytes: Buffer, identity: ContainedPathChainIdentity) => void;
     status?: readonly string[];
   } = {},
 ): Promise<TaskData[] | TaskSummary[]> {
@@ -250,6 +259,8 @@ export async function listLocalTasks(
   const entries = opts.strictRoot
     ? await readdir(context.root, { withFileTypes: true })
     : await readdir(context.root, { withFileTypes: true }).catch(() => []);
+  if (opts.observeSource && entries.some((e) => e.isSymbolicLink()))
+    throw new Error("Ambiguous task directory");
   const dirs = entries
     .filter((entry) => entry.isDirectory() && entry.name !== ".cache")
     .map((entry) => entry.name)
@@ -283,7 +294,7 @@ export async function listLocalTasks(
   const readmeStatsByDir = new Map(readmeStats.map((entry) => [entry.dirName, entry]));
   const readmeFingerprint = buildReadmeFingerprint(readmeStats);
   const indexPath = resolveTaskIndexPath(context.root);
-  const cachedIndex = await loadTaskIndex(indexPath);
+  const cachedIndex = opts.observeSource ? null : await loadTaskIndex(indexPath);
   if (projectionOnly) {
     const cachedProjection = readFreshCachedProjection({
       cachedIndex,
@@ -337,9 +348,9 @@ export async function listLocalTasks(
       indexDirty = true;
     }
 
-    let text = "";
+    let source;
     try {
-      text = await readLocalTaskReadme(
+      source = await readLocalTaskReadme(
         context,
         readmePath,
         `task README ${dirName}`,
@@ -350,6 +361,7 @@ export async function listLocalTasks(
       return null;
     }
 
+    const { contents: text, identity } = source;
     let parsed;
     try {
       parsed = parseTaskReadme(text);
@@ -365,6 +377,9 @@ export async function listLocalTasks(
     }
 
     const taskId = resolveTaskFrontmatterId(frontmatter, dirName).trim();
+    if (opts.observeSource && frontmatter.id !== dirName)
+      throw new Error("Task directory identity mismatch");
+    opts.observeSource?.(taskId, source.bytes, identity);
     let task;
     try {
       task = taskDataFromParsedReadme({
@@ -448,7 +463,7 @@ export async function getLocalTask(
   const readmePath = taskReadmePath(context.root, taskId);
   let text = "";
   try {
-    text = await readLocalTaskReadme(context, readmePath, `task README ${taskId}`);
+    ({ contents: text } = await readLocalTaskReadme(context, readmePath, `task README ${taskId}`));
   } catch (err) {
     const code = (err as { code?: string } | null)?.code;
     if (code === "ENOENT") return null;

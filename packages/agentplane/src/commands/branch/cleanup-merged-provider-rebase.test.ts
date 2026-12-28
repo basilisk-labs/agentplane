@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import { defaultConfig } from "@agentplaneorg/core/config";
 import { readTask } from "@agentplaneorg/core/tasks";
 
+import { createTask, markDone } from "./cleanup-merged.targeted.support.test.js";
 import { runCli } from "../../cli/run-cli.js";
 import { resolveProviderReconciliation } from "./cleanup-merged-provider-reconciliation.js";
 import {
@@ -52,41 +53,6 @@ type TargetedFixture = {
   unrelatedBranch: string;
   unrelatedWorktreePath: string;
 };
-
-async function createTask(root: string, title: string): Promise<string> {
-  const io = captureStdIO();
-  try {
-    expect(
-      await runCli([
-        "task",
-        "new",
-        "--title",
-        title,
-        "--description",
-        "targeted cleanup fixture",
-        "--priority",
-        "med",
-        "--owner",
-        "CODER",
-        "--tag",
-        "nodejs",
-        "--root",
-        root,
-      ]),
-    ).toBe(0);
-    return io.stdout.trim();
-  } finally {
-    io.restore();
-  }
-}
-
-function markDone(readme: string, commitHash: string): string {
-  const done = readme.replace('status: "TODO"', 'status: "DONE"');
-  const commitBlock = `commit:\n  hash: "${commitHash}"\n  message: "pre-merge closure basis"`;
-  return done.includes("commit: null")
-    ? done.replace("commit: null", commitBlock)
-    : done.replace("comments:", `${commitBlock}\ncomments:`);
-}
 
 async function createTargetedFixture(
   opts: { providerRebased?: boolean; providerExtraPatch?: boolean } = {},

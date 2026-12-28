@@ -1,3 +1,4 @@
+import { readCreationSnapshot } from "./new-snapshot.js";
 import {
   checkCompletedScopeFinish,
   checkCompletedScopeColdReaders,
@@ -807,10 +808,13 @@ it(
       proof.completedScopeAdmissionIds(task)[0]!,
     );
     const stableHead = git(f.root, "rev-parse", "HEAD");
+    const verified = await readCreationSnapshot(command);
+    expect(verified?.unverified.size).toBe(0);
     for (const name of ["intent.json", "result.json", "journal.json"]) {
       const file = path.join(dir, name),
         raw = await readFile(file, "utf8");
       await rename(file, `${file}.retained`);
+      await expect(readCreationSnapshot(command)).rejects.toThrow();
       await expect(command.taskBackend.getTask(f.id)).rejects.toThrow();
       const active = await invoke(f.root, ["task", "active", "--json"]);
       expect(active.code, active.stdout + active.stderr).toBe(0);
@@ -839,6 +843,7 @@ it(
         JSON.stringify({ ...(JSON.parse(raw) as Record<string, unknown>), forged: true }),
         { mode: 0o600 },
       );
+      await expect(readCreationSnapshot(command)).rejects.toThrow();
       await expect(command.taskBackend.listTasks()).rejects.toThrow();
       await expect(command.taskBackend.listProjectionTasks!()).rejects.toThrow();
       const refused = await invoke(f.root, ["task", "advance", f.id, "--agent-json"]);

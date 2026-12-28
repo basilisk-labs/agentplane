@@ -1,3 +1,4 @@
+import { readCreationSnapshot } from "./new-snapshot.js";
 import path from "node:path";
 import { createCanonicalTask } from "./kernel-create.js";
 import {
@@ -19,6 +20,7 @@ import {
   materializeTaskGraphDraft,
 } from "../../runtime/task-intake/index.js";
 import { makeReadOnlyExecutionContext } from "../../runtime/execution-context.js";
+import { resolveCommonGitDirectory } from "../../shared/env.js";
 import { CliError } from "../../shared/errors.js";
 import {
   backendUsesLocalTaskStore,
@@ -228,7 +230,7 @@ export async function runTaskNewParsed(opts: {
       ".task-create",
       "README.md",
     );
-    return await withTaskReadmeTransaction(creationLockPath, async () => {
+    const createUnderLock = async () => {
       await ctx.taskBackend.assertLocalMutationReady?.();
       const creationHead = await gitRevParse(ctx.resolvedProject.gitRoot, ["HEAD^{commit}"]).catch(
         () => null,
@@ -253,8 +255,15 @@ export async function runTaskNewParsed(opts: {
               }),
             }
           : p.extensions;
-      const existingTasks = await ctx.taskBackend.listTasks();
-      const duplicateTasks = listOpenTaskDuplicates(existingTasks, p.title);
+      const snapshot = await readCreationSnapshot(ctx);
+      const existingTasks = snapshot?.tasks ?? (await ctx.taskBackend.listTasks());
+      const duplicateTasks = listOpenTaskDuplicates(existingTasks, p.title, snapshot?.unverified);
+      if (duplicateTasks.some(({ task }) => snapshot?.unverified.has(task.id)))
+        throw new CliError({
+          exitCode: 3,
+          code: "E_VALIDATION",
+          message: "Title overlaps an unverified historical task.",
+        });
       const exactDuplicateTasks = duplicateTasks.filter((match) => match.severity === "exact");
       if (exactDuplicateTasks.length > 0 && !p.allowDuplicate) {
         throw new CliError({
@@ -297,8 +306,10 @@ export async function runTaskNewParsed(opts: {
       }
       const requiresVerifySteps = requiresVerifyStepsByPrimary(p.tags, ctx.config);
       await warnIfUnknownOwner(ctx, p.owner);
+      snapshot?.checkDependencies(taskId, p.dependsOn);
       await ensureTaskDependsOnGraphIsAcyclic({
         backend: ctx.taskBackend,
+        snapshot: snapshot?.tasks,
         taskId,
         dependsOn: p.dependsOn,
       });
@@ -418,6 +429,7 @@ export async function runTaskNewParsed(opts: {
         });
       }
 
+      await snapshot?.revalidate();
       const created = await createCanonicalTask(ctx, task, p.suppliedPlan);
       if (opts.printTaskId !== false) process.stdout.write(`${created.task_id}\n`);
       return {
@@ -426,7 +438,15 @@ export async function runTaskNewParsed(opts: {
         backend_id: created.backend_id,
         artifact_paths: created.artifact_paths,
       };
-    });
+    };
+    const options = backendUsesLocalTaskStore(ctx)
+      ? {
+          candidateDirectory: await resolveCommonGitDirectory(ctx.resolvedProject.gitRoot),
+          timeoutMs: 60_000,
+          retryMs: 100,
+        }
+      : undefined;
+    return await withTaskReadmeTransaction(creationLockPath, createUnderLock, options);
   } catch (err) {
     throw mapBackendError(err, { command: "task new", root: opts.rootOverride ?? null });
   }
