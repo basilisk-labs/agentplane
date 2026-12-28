@@ -217,11 +217,13 @@ describe("commands/workflow", () => {
         },
       });
 
-    const created = await Promise.all([create("Concurrent A"), create("Concurrent B")]);
+    const titles = ["Concurrent A", "Concurrent B"];
+    const created = await Promise.all(titles.map(create));
 
-    expect(listTasks).toHaveBeenCalledTimes(2);
+    expect(listTasks).not.toHaveBeenCalled();
     expect(new Set(created.map((result) => result.task_id)).size).toBe(2);
-    for (const result of created) {
+    for (const [index, result] of created.entries()) {
+      expect(await ctx.taskBackend.getTask(result.task_id)).toMatchObject({ title: titles[index] });
       expect(result).toMatchObject({ revision: 1, backend_id: "local" });
       expect(result.artifact_paths).toEqual([`.agentplane/tasks/${result.task_id}/README.md`]);
     }

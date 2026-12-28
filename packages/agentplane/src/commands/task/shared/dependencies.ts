@@ -1,7 +1,6 @@
 import { parseTaskStatus } from "@agentplaneorg/core/tasks";
 
 import {
-  toTaskSummary,
   type TaskBackend,
   type TaskData,
   type TaskSummary,
@@ -51,6 +50,7 @@ function hasDependsOnCycle(dependsOnMap: Map<string, string[]>): string[] | null
 }
 
 export async function ensureTaskDependsOnGraphIsAcyclic(opts: {
+  snapshot?: Pick<TaskSummary, "id" | "depends_on">[];
   backend: Pick<TaskBackend, "listTasks" | "listProjectionTasks">;
   taskId: string;
   dependsOn: string[];
@@ -64,13 +64,11 @@ export async function ensureTaskDependsOnGraphIsAcyclic(opts: {
     });
   }
 
-  let normalizedTasks: TaskSummary[];
-  if (opts.backend.listProjectionTasks) {
-    normalizedTasks = await opts.backend.listProjectionTasks();
-  } else {
-    const tasks = await opts.backend.listTasks();
-    normalizedTasks = tasks.map((task) => toTaskSummary(task));
-  }
+  const normalizedTasks =
+    opts.snapshot ??
+    (opts.backend.listProjectionTasks
+      ? await opts.backend.listProjectionTasks()
+      : await opts.backend.listTasks());
   const depMap = new Map<string, string[]>();
   for (const task of normalizedTasks) {
     const taskId = String(task.id || "").trim();

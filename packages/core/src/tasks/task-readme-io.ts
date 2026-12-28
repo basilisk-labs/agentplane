@@ -1,6 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
-import { link, lstat, mkdir, open, readFile, readdir, readlink, unlink } from "node:fs/promises";
+import {
+  link,
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  readFile,
+  readdir,
+  readlink,
+  realpath,
+  rmdir,
+  unlink,
+} from "node:fs/promises";
 import { hostname } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -42,6 +54,8 @@ type TaskReadmeLockLease = ObservedTaskReadmeLock & {
 };
 
 export type TaskReadmeTransactionOptions = {
+  /** Existing private directory on the lock filesystem, outside the watched task tree. */
+  candidateDirectory?: string;
   timeoutMs?: number;
   retryMs?: number;
 };
@@ -263,7 +277,7 @@ async function lockOwnerStatus(
 async function writeLockCandidate(
   candidatePath: string,
   record: TaskReadmeLockRecord,
-): Promise<void> {
+): Promise<FileIdentity> {
   const handle = await open(
     candidatePath,
     constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
@@ -273,7 +287,9 @@ async function writeLockCandidate(
   try {
     await handle.writeFile(`${JSON.stringify(record)}\n`, "utf8");
     await handle.sync();
+    const candidateIdentity = identity(await handle.stat({ bigint: true }));
     complete = true;
+    return candidateIdentity;
   } finally {
     await handle.close();
     if (!complete) await unlink(candidatePath).catch(() => null);
@@ -419,20 +435,39 @@ async function acquireTaskReadmeLock(
     owner_started_at: owner.started_at,
     acquired_at: new Date().toISOString(),
   };
-  const candidatePath = candidatePathFor(lockPath, generation);
-  await writeLockCandidate(candidatePath, record);
+  // Only the unpublished inode moves. All clients still contend on the original hard link.
+  const candidateDirectory = options.candidateDirectory ?? path.dirname(lockPath);
+  const originalPath = candidatePathFor(
+    path.join(candidateDirectory, path.basename(lockPath)),
+    generation,
+  );
+  let candidateIdentity = await writeLockCandidate(originalPath, record);
+  let candidatePath = originalPath;
+  let staging: string | undefined;
   const timeoutMs = options.timeoutMs ?? TASK_README_LOCK_TIMEOUT_MS;
   const retryMs = options.retryMs ?? TASK_README_LOCK_RETRY_MS;
-  let deadline = Date.now() + timeoutMs;
+  let deadline = performance.now() + timeoutMs;
+  const remaining = () =>
+    options.candidateDirectory ? Math.max(0, deadline - performance.now()) : timeoutMs;
   let recoveryAttempts = 0;
+  let lease: TaskReadmeLockLease | undefined;
+  const failures: unknown[] = [];
 
   try {
     await removeAbandonedRecoveryClaims(lockPath);
-    for (;;) {
+    while (!options.candidateDirectory || remaining() > 0) {
+      let linking = true;
       try {
         await link(candidatePath, lockPath);
-        await syncDirectory(path.dirname(lockPath));
-        if (!(await waitForRecoveryClaimsToClear(lockPath, timeoutMs, retryMs))) {
+        linking = false;
+        try {
+          await syncDirectory(path.dirname(lockPath));
+        } catch (error) {
+          // The link is visible. Roll back only if release still sees our generation and inode.
+          lease = { lockPath, record, identity: candidateIdentity };
+          throw error;
+        }
+        if (!(await waitForRecoveryClaimsToClear(lockPath, remaining(), retryMs))) {
           const published = await readObservedLock(lockPath);
           if (published?.record.generation === generation) {
             await unlink(lockPath);
@@ -441,12 +476,8 @@ async function acquireTaskReadmeLock(
           throw new Error(`Timed out waiting for task README lock recovery: ${lockPath}`);
         }
         const observed = await readObservedLock(lockPath);
-        if (!observed) {
-          deadline = Date.now() + timeoutMs;
-          continue;
-        }
-        if (observed.record.generation !== generation) {
-          deadline = Date.now() + timeoutMs;
+        if (observed?.record.generation !== generation) {
+          if (!options.candidateDirectory) deadline = performance.now() + timeoutMs;
           continue;
         }
         if (
@@ -454,9 +485,27 @@ async function acquireTaskReadmeLock(
         ) {
           throw new Error(`Task README lock publication could not be verified: ${lockPath}`);
         }
-        return { ...observed, lockPath };
+        lease = { ...observed, lockPath };
+        break;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException | null)?.code !== "EEXIST") throw error;
+        if (!linking) throw error;
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        if (code === "EXDEV" && options.candidateDirectory && !staging) {
+          // A separate Git volume cannot publish here. Keep the waiter outside the watched root.
+          const watched = path.resolve(path.dirname(lockPath));
+          const parent = path.dirname(watched);
+          if (watched === parent || (await realpath(watched)) !== watched) throw error;
+          const directory = await lstat(parent);
+          const tasks = await lstat(watched);
+          if (!directory.isDirectory() || !tasks.isDirectory() || directory.dev !== tasks.dev)
+            throw error;
+          staging = await mkdtemp(path.join(parent, ".task-create-"));
+          const local = path.join(staging, path.basename(originalPath));
+          candidateIdentity = await writeLockCandidate(local, record);
+          candidatePath = local;
+          continue;
+        }
+        if (code !== "EEXIST") throw error;
       }
 
       const observed = await readObservedLock(lockPath);
@@ -471,23 +520,44 @@ async function acquireTaskReadmeLock(
           owner_command: owner.command,
           owner_started_at: owner.started_at,
         });
-        if (recovered || (await waitForRecoveryClaimsToClear(lockPath, timeoutMs, retryMs))) {
-          deadline = Date.now() + timeoutMs;
+        if (recovered || (await waitForRecoveryClaimsToClear(lockPath, remaining(), retryMs))) {
+          if (!options.candidateDirectory) deadline = performance.now() + timeoutMs;
           continue;
         }
       }
-      if (Date.now() >= deadline) {
-        throw new Error(
-          `Timed out waiting for task README lock: ${lockPath} ` +
-            `(owner_status=${ownerStatus}; unverifiable locks are retained fail-closed)`,
-        );
-      }
+      if (performance.now() >= deadline) break;
       await sleep(retryMs);
     }
-  } finally {
-    await unlink(candidatePath).catch(() => null);
-    await syncDirectory(path.dirname(lockPath));
+    if (!lease) {
+      const status = await lockOwnerStatus(await readObservedLock(lockPath));
+      throw new Error(
+        `Timed out waiting for task README lock: ${lockPath} ` +
+          `(owner_status=${status}; unverifiable locks are retained fail-closed)`,
+      );
+    }
+  } catch (error) {
+    failures.push(error);
   }
+
+  // Ownership transfers to the caller only after candidate cleanup succeeds.
+  try {
+    if (candidatePath !== originalPath) await unlink(candidatePath);
+    if (staging) await rmdir(staging);
+  } catch (error) {
+    failures.push(error);
+  }
+  const remember = (error: unknown) => failures.push(error);
+  await unlink(originalPath).catch(remember);
+  await syncDirectory(candidateDirectory).catch(remember);
+  if (lease) {
+    if (failures.length === 0) return lease;
+    await releaseTaskReadmeLock(lease).catch(remember);
+  }
+  if (failures.length === 1) throw failures[0];
+  throw new AggregateError(
+    failures,
+    `Task README lock acquisition and cleanup failed: ${lockPath}`,
+  );
 }
 
 async function releaseTaskReadmeLock(lease: TaskReadmeLockLease): Promise<void> {

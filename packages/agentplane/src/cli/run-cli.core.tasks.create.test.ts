@@ -16,6 +16,7 @@ import {
   loadAgentTemplates,
   loadAgentsTemplate,
 } from "../agents/agents-template.js";
+import { makeTaskFixture } from "@agentplane/testkit/task";
 import * as taskBackend from "../backends/task-backend.js";
 import {
   captureStdIO,
@@ -95,11 +96,16 @@ describe("runCli", { timeout: TASKS_CLI_TIMEOUT_MS }, () => {
     await commitAll(root, "seed primary checkout");
 
     const taskWorktree = path.join(root, ".agentplane", "worktrees", "existing-task");
+    const existing = "202608211010-EXST01";
     const execFileAsync = promisify(execFile);
-    await execFileAsync(
-      "git",
-      ["worktree", "add", "-b", "task/202608211010-EXIST1/work", taskWorktree],
-      { cwd: root },
+    await execFileAsync("git", ["worktree", "add", "-b", `task/${existing}/work`, taskWorktree], {
+      cwd: root,
+    });
+    const owner = new taskBackend.LocalBackend({
+      dir: path.join(taskWorktree, config.paths.workflow_dir),
+    });
+    await owner.writeTask(
+      makeTaskFixture({ id: existing, title: "Existing work", priority: "med" }),
     );
 
     const io = captureStdIO();

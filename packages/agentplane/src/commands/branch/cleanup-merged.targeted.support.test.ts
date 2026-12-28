@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import { defaultConfig } from "@agentplaneorg/core/config";
 import { parseTaskReadme, readTask, renderTaskFrontmatter } from "@agentplaneorg/core/tasks";
 
+import { materializeLegacyDrainIdentityFixture } from "../shared/native-task-identity-fixture.js";
 import { runCli } from "../../cli/run-cli.js";
 import {
   captureStdIO,
@@ -59,8 +60,17 @@ export async function createTask(root: string, title: string): Promise<string> {
         "--root",
         root,
       ]),
+      io.stderr,
     ).toBe(0);
-    return io.stdout.trim();
+    const taskId = io.stdout.trim();
+    // The cleanup fixture projects legacy closure fields without a kernel transition.
+    await materializeLegacyDrainIdentityFixture({
+      root,
+      task_id: taskId,
+      adopt_canonical_as_legacy: true,
+      ownership_only: true,
+    });
+    return taskId;
   } finally {
     io.restore();
   }

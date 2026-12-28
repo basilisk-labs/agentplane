@@ -27,12 +27,28 @@ describe("task new primary-checkout routing", { timeout: 180_000 }, () => {
     config.workflow_mode = "branch_pr";
     await writeConfig(root, config);
     await writeFile(path.join(root, "seed.txt"), "seed\n", "utf8");
+    const parsed = {
+      description: "Keep sibling task ownership out of the invoking task worktree.",
+      owner: "CODER",
+      priority: "med" as const,
+      tags: ["workflow"],
+      dependsOn: [],
+      verify: [],
+      showBlueprint: false,
+      allowDuplicate: false,
+    };
+    const owner = await runTaskNewParsed({
+      cwd: root,
+      rootOverride: root,
+      parsed: { ...parsed, title: "Existing worktree owner" },
+      printTaskId: false,
+    });
     await commitAll(root, "seed primary checkout");
 
     const taskWorktree = path.join(root, ".agentplane", "worktrees", "existing-task");
     await promisify(execFile)(
       "git",
-      ["worktree", "add", "-b", "task/202608211010-EXIST3/work", taskWorktree],
+      ["worktree", "add", "-b", `task/${owner.task_id}/work`, taskWorktree],
       { cwd: root },
     );
 
@@ -43,17 +59,7 @@ describe("task new primary-checkout routing", { timeout: 180_000 }, () => {
     const created = await runTaskNewParsed({
       cwd: taskWorktree,
       rootOverride: taskWorktree,
-      parsed: {
-        title: "Primary checkout sibling",
-        description: "Keep sibling task ownership out of the invoking task worktree.",
-        owner: "CODER",
-        priority: "med",
-        tags: ["workflow"],
-        dependsOn: [],
-        verify: [],
-        showBlueprint: false,
-        allowDuplicate: false,
-      },
+      parsed: { ...parsed, title: "Primary checkout sibling" },
     });
 
     expect(

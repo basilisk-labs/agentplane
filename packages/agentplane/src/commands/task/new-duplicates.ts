@@ -2,6 +2,7 @@ import { normalizeTaskStatus, parseTaskStatus } from "@agentplaneorg/core/tasks"
 
 import type { TaskData } from "../../backends/task-backend/shared/types.js";
 
+type DuplicateSource = Pick<TaskData, "id" | "title" | "status">;
 const TASK_NEW_SIMILAR_TITLE_THRESHOLD = 0.75;
 function normalizeDuplicateTitleTokens(value: string): string[] {
   return value
@@ -46,13 +47,15 @@ function duplicateTaskSeverity(taskTitle: string, titleKey: string): DuplicateTa
 }
 
 export function listOpenTaskDuplicates(
-  tasks: TaskData[],
+  tasks: DuplicateSource[],
   title: string,
-): { task: TaskData; score: number; severity: DuplicateTaskSeverity }[] {
+  unverified?: ReadonlySet<string>,
+): { task: DuplicateSource; score: number; severity: DuplicateTaskSeverity }[] {
   const titleKey = normalizeDuplicateTitleKey(title);
   return tasks
     .filter((task) => {
       const status = parseTaskStatus(task.status);
+      if (unverified?.has(task.id)) return true;
       return status !== null && status !== "DONE";
     })
     .map((task) => ({
@@ -69,7 +72,7 @@ export function listOpenTaskDuplicates(
 }
 
 export function formatDuplicateTaskMessage(
-  duplicates: { task: TaskData; score: number; severity: "exact" | "similar" }[],
+  duplicates: { task: DuplicateSource; score: number; severity: "exact" | "similar" }[],
   allowDuplicate: boolean,
   mode: "blocked" | "warning",
 ): string {

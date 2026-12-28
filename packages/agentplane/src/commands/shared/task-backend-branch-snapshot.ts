@@ -69,7 +69,7 @@ export async function readCompletedScopeCommandSource(
   };
 }
 
-function needsCompletedScopeAuthentication(task: TaskData): boolean {
+export function needsCompletedScopeAuthentication(task: TaskData): boolean {
   if (Object.hasOwn(task.extensions ?? {}, COMPLETED_SCOPE_ADMISSIONS)) return true;
   const request = parseTaskScopeExtensionRequestState(task);
   // A legacy partial is an applied external repair with no Kernel WorkItem.
@@ -83,7 +83,7 @@ function needsCompletedScopeAuthentication(task: TaskData): boolean {
   );
 }
 
-async function authenticateSource(
+export async function authenticateSource(
   ctx: CommandContext,
   task: TaskData,
   raw: string,

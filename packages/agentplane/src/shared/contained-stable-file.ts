@@ -1,7 +1,7 @@
 import { lstat, realpath, readdir } from "node:fs/promises";
 import path from "node:path";
 
-import { readStableRegularTextNoFollow, type StableFileIdentity } from "./stable-file.js";
+import { readStableRegularFileNoFollow, type StableFileIdentity } from "./stable-file.js";
 
 type PathIdentity = StableFileIdentity & {
   path: string;
@@ -236,7 +236,7 @@ export async function assertContainedPathChainIdentityUnchanged(
   }
 }
 
-export async function readContainedStableTextNoFollow(opts: {
+type ContainedTextReadOptions = {
   repository_root: string;
   file_path: string;
   label: string;
@@ -244,7 +244,18 @@ export async function readContainedStableTextNoFollow(opts: {
   expected_identity?: StableFileIdentity;
   /** @internal Deterministic race injection for security regression tests. */
   after_containment_check?: () => Promise<void>;
-}): Promise<string> {
+};
+
+export async function readContainedStableTextNoFollow(
+  opts: ContainedTextReadOptions,
+): Promise<string> {
+  const { contents } = await readContainedStableTextWithIdentityNoFollow(opts);
+  return contents;
+}
+
+export async function readContainedStableTextWithIdentityNoFollow(
+  opts: ContainedTextReadOptions,
+): Promise<{ contents: string; bytes: Buffer; identity: ContainedPathChainIdentity }> {
   const repositoryRootInput = path.resolve(opts.repository_root);
   const filePathInput = path.resolve(opts.file_path);
   const relativePath = relativeDescendant(repositoryRootInput, filePathInput, opts.label);
@@ -267,7 +278,7 @@ export async function readContainedStableTextNoFollow(opts: {
   try {
     const beforeRealpaths = await resolveContainedRealpaths(repositoryRoot, filePath, opts.label);
     await opts.after_containment_check?.();
-    const contents = await readStableRegularTextNoFollow(filePath, opts.label, {
+    const bytes = await readStableRegularFileNoFollow(filePath, opts.label, {
       max_bytes: opts.max_bytes,
       expected_identity: expectedIdentity,
     });
@@ -281,7 +292,16 @@ export async function readContainedStableTextNoFollow(opts: {
     ) {
       throw unsafeObservation(`Refusing changed ${opts.label} path: ${filePath}`);
     }
-    return contents;
+    return {
+      contents: bytes.toString("utf8"),
+      bytes,
+      identity: {
+        repository_root: repositoryRoot,
+        file_path: filePath,
+        target_exists: true,
+        identities: afterChain,
+      },
+    };
   } catch (error) {
     convertDisappearedPath(error, filePath, opts.label);
   }
