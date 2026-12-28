@@ -88,7 +88,7 @@ describe("task PR artifact auto-commit", () => {
     expect(commit).toHaveBeenCalledWith(
       expect.objectContaining({
         env: { AGENTPLANE_TASK_ID: "202606042225-FE57GC" },
-        skipHooks: true,
+        skipHooks: false,
         timeoutMs: 123,
       }),
     );

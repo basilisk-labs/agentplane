@@ -42,6 +42,15 @@ vi.mock("../../shared/write-if-changed.js", async (importOriginal) => {
   return { ...actual, writeJsonStableIfChanged: mocks.writeJsonStableIfChanged };
 });
 
+async function writeVerificationJson(filePath: string, value: unknown): Promise<boolean> {
+  if (typeof filePath !== "string" || !path.isAbsolute(filePath)) {
+    throw new TypeError("Expected an absolute verification path");
+  }
+  await mkdir(path.dirname(filePath), { recursive: true });
+  await writeFile(filePath, `${JSON.stringify(value)}\n`, "utf8");
+  return true;
+}
+
 async function makeRepo(): Promise<string> {
   const root = await mkGitRepoRootWithCommit();
   await writeDefaultConfig(root);
@@ -88,6 +97,11 @@ describe("task verification durability", () => {
     mocks.writeJsonStableIfChanged.mockReset();
   });
 
+  it("rejects a mock cleanup call without a verification path", async () => {
+    mocks.writeJsonStableIfChanged.mockImplementation(writeVerificationJson);
+    await expect(mocks.writeJsonStableIfChanged()).rejects.toThrow(TypeError);
+  });
+
   it.each([
     ["explicit", false],
     ["creation_checkout", false],
@@ -95,10 +109,7 @@ describe("task verification durability", () => {
   ] as const)(
     "preserves %s provenance across interrupted=%s verification and retry",
     async (source, interrupted) => {
-      mocks.writeJsonStableIfChanged.mockImplementation(async (filePath, value) => {
-        await writeFile(String(filePath), `${JSON.stringify(value)}\n`, "utf8");
-        return true;
-      });
+      mocks.writeJsonStableIfChanged.mockImplementation(writeVerificationJson);
       const root = await makeRepo();
       const taskId = "202602050900-V1F4P";
       await addTask(root, taskId);
@@ -195,12 +206,7 @@ describe("task verification durability", () => {
     const ctx = await loadCommandContext({ cwd: root, rootOverride: null });
     const current = await ctx.taskBackend.getTask(taskId);
     if (!current) throw new Error("missing task fixture");
-    mocks.writeJsonStableIfChanged.mockImplementationOnce(async (filePath, value) => {
-      const resolvedPath = String(filePath);
-      await mkdir(path.dirname(resolvedPath), { recursive: true });
-      await writeFile(resolvedPath, `${JSON.stringify(value)}\n`, "utf8");
-      return true;
-    });
+    mocks.writeJsonStableIfChanged.mockImplementationOnce(writeVerificationJson);
     const mutation = vi
       .spyOn(taskMutation, "applyTaskMutation")
       .mockImplementationOnce(async (options) => {
@@ -278,12 +284,7 @@ describe("task verification durability", () => {
         "<!-- END VERIFICATION RESULTS -->",
       ].join("\n"),
     });
-    mocks.writeJsonStableIfChanged.mockImplementation(async (filePath, value) => {
-      const resolvedPath = String(filePath);
-      await mkdir(path.dirname(resolvedPath), { recursive: true });
-      await writeFile(resolvedPath, `${JSON.stringify(value)}\n`, "utf8");
-      return true;
-    });
+    mocks.writeJsonStableIfChanged.mockImplementation(writeVerificationJson);
     await cmdVerifyParsed({
       ctx,
       cwd: root,
@@ -396,12 +397,7 @@ describe("task verification durability", () => {
     async (checkout) => {
       const root = await makeRepo();
       const taskId = "202602050900-V1F4D";
-      mocks.writeJsonStableIfChanged.mockImplementation(async (filePath, value) => {
-        const resolvedPath = String(filePath);
-        await mkdir(path.dirname(resolvedPath), { recursive: true });
-        await writeFile(resolvedPath, `${JSON.stringify(value)}\n`, "utf8");
-        return true;
-      });
+      mocks.writeJsonStableIfChanged.mockImplementation(writeVerificationJson);
       await addTask(root, taskId);
       const baseBranch = "main";
       await execFileAsync("git", ["add", "-f", `.agentplane/tasks/${taskId}/README.md`], {
@@ -678,12 +674,7 @@ describe("task verification durability", () => {
           workflow_route_baseline: { start_head_sha: baseSha },
         },
       });
-      mocks.writeJsonStableIfChanged.mockImplementation(async (filePath, value) => {
-        const resolvedPath = String(filePath);
-        await mkdir(path.dirname(resolvedPath), { recursive: true });
-        await writeFile(resolvedPath, `${JSON.stringify(value)}\n`, "utf8");
-        return true;
-      });
+      mocks.writeJsonStableIfChanged.mockImplementation(writeVerificationJson);
       const verify = () =>
         cmdVerifyParsed({
           ctx,

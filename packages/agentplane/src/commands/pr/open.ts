@@ -1,3 +1,4 @@
+import type { PrPublicationCheck } from "./internal/auto-commit.js";
 import path from "node:path";
 
 import { mapBackendError } from "../../cli/error-map.js";
@@ -9,7 +10,7 @@ import { loadCommandContext, type CommandContext } from "../shared/task-backend.
 
 import { pushTaskBranchUpstreamIfConfigured } from "./branch-publication.js";
 import { resolvePrFlowStatus } from "./flow-status.js";
-import { maybeAutoCommitTaskPrArtifacts } from "./internal/auto-commit.js";
+import { preparePrPublication, maybeAutoCommitTaskPrArtifacts } from "./internal/auto-commit.js";
 import { resolveChangeRequestIdentity } from "./internal/change-request-provider.js";
 import { resolveProviderBaseBranch } from "./internal/provider-base.js";
 import { resolveReviewedPublicationBase } from "./internal/reviewed-publication-base.js";
@@ -95,8 +96,10 @@ export async function cmdPrOpen(opts: {
       workflowMode,
       base: taskCommand.execution.base_ref,
     });
+    let initialCommit: boolean | string = false;
     if (initialSync.meta.branch) {
-      await maybeAutoCommitTaskPrArtifacts({
+      initialCommit = await maybeAutoCommitTaskPrArtifacts({
+        returnHead: true,
         ctx: commandCtx,
         taskId: opts.taskId,
         relatedTaskIds: opts.includeTaskIds,
@@ -106,6 +109,33 @@ export async function cmdPrOpen(opts: {
       });
     }
 
+    if (!opts.syncOnly && !initialSync.meta.branch)
+      throw new Error("Publication branch is unavailable");
+    const preparedWrite =
+      !opts.syncOnly && initialSync.meta.branch
+        ? await preparePrPublication({
+            ...(typeof initialCommit === "string" ? { expectedHead: initialCommit } : {}),
+            gitRoot: commandCtx.resolvedProject.gitRoot,
+            branch: initialSync.meta.branch,
+            artifactDirectory: initialSync.prDir,
+            provider: initialSync.meta.provider,
+            baseBranch: initialSync.meta.base ?? null,
+          })
+        : undefined;
+    const taskState = preparedWrite
+      ? JSON.stringify(await commandCtx.taskBackend.getTask(opts.taskId))
+      : null;
+    const assertTaskAuthority = async () => {
+      if (JSON.stringify(await commandCtx.taskBackend.getTask(opts.taskId)) !== taskState)
+        throw new Error("Publication task authority changed");
+    };
+    const beforeWrite: PrPublicationCheck | undefined = preparedWrite
+      ? async (published, payload) => {
+          await assertTaskAuthority();
+          await preparedWrite(published, payload);
+          await assertTaskAuthority();
+        }
+      : undefined;
     if (!opts.syncOnly && initialSync.meta.branch) {
       if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu.test(taskCommand.execution.base_ref.trim())) {
         const reviewedPublicationBase = await resolveReviewedPublicationBase({
@@ -129,7 +159,9 @@ export async function cmdPrOpen(opts: {
         }
       }
       try {
+        await beforeWrite!(false);
         await pushTaskBranchUpstreamIfConfigured({
+          reviewed: preparedWrite!.reviewed,
           gitRoot: commandCtx.resolvedProject.gitRoot,
           branch: initialSync.meta.branch,
           baseBranch: initialSync.meta.base ?? null,
@@ -160,12 +192,14 @@ export async function cmdPrOpen(opts: {
           branch: opts.branch,
           includeTaskIds: opts.includeTaskIds,
           remoteMode: "auto",
+          beforeWrite,
           workflowMode,
           base: taskCommand.execution.base_ref,
         });
 
     if (!opts.syncOnly && meta.branch) {
       const committed = await maybeAutoCommitTaskPrArtifacts({
+        returnHead: true,
         ctx: commandCtx,
         taskId: opts.taskId,
         relatedTaskIds: opts.includeTaskIds,
@@ -190,7 +224,18 @@ export async function cmdPrOpen(opts: {
       if (committed) {
         let published: boolean;
         try {
+          if (typeof committed !== "string") throw new Error("Missing artifact commit");
+          const finalBinding = await preparePrPublication({
+            expectedHead: committed,
+            previous: preparedWrite!.reviewed,
+            gitRoot: commandCtx.resolvedProject.gitRoot,
+            branch: meta.branch,
+          });
+          await assertTaskAuthority();
+          await finalBinding(false);
+          await assertTaskAuthority();
           published = await pushTaskBranchUpstreamIfConfigured({
+            reviewed: finalBinding.reviewed,
             gitRoot: commandCtx.resolvedProject.gitRoot,
             branch: meta.branch,
             baseBranch: meta.base ?? null,

@@ -1,7 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-
+import type { PrPublicationPayload } from "./auto-commit.js";
 import { normalizeGhTransportError } from "../../shared/gh-transport.js";
 import { CliError } from "../../../shared/errors.js";
 import type {
@@ -15,6 +12,7 @@ import {
   type RecordedGitHostIdentity,
 } from "./git-host-identity.js";
 import { runGhApiJson } from "./gh-api.js";
+import { withJsonPayload } from "./json-payload.js";
 import {
   observeExistingGithubPrByBranch,
   observeExistingGithubPrByNumber,
@@ -188,32 +186,33 @@ function githubMutationFailure(
   };
 }
 
-async function withJsonPayload<T>(
-  label: string,
-  payload: Record<string, unknown>,
-  run: (payloadPath: string) => Promise<T>,
-): Promise<T> {
-  const directory = await mkdtemp(path.join(os.tmpdir(), `agentplane-${label}-`));
-  const payloadPath = path.join(directory, "payload.json");
-  try {
-    await writeFile(payloadPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-    return await run(payloadPath);
-  } finally {
-    await rm(directory, { recursive: true, force: true }).catch(() => null);
-  }
-}
-
 export async function tryCreateChangeRequest(opts: {
   gitRoot: string;
   branch: string;
   baseBranch: string | null;
   title: string;
   body: string;
+  expectedHead?: string | null;
+  beforeWrite?: (payload: PrPublicationPayload) => Promise<void>;
   identity: GitHostIdentity;
 }): Promise<ChangeRequestMutationResult> {
+  opts = Object.freeze({ ...opts, identity: Object.freeze({ ...opts.identity }) });
   if (opts.identity.provider === "gitlab") return tryCreateGitLabMr(opts);
   const created = await tryCreateGithubPr(opts);
   if (created.observed) {
+    if (
+      opts.expectedHead &&
+      (created.observed.headSha !== opts.expectedHead ||
+        created.observed.headRef !== opts.branch ||
+        created.observed.base !== opts.baseBranch ||
+        (opts.beforeWrite &&
+          (created.observed.title !== opts.title || created.observed.body !== opts.body)))
+    )
+      return {
+        observed: null,
+        stagedReason: "GitHub create outcome uncertain; response differs from prepared payload",
+        artifactState: "remote_failed",
+      };
     return {
       observed: normalizeGithubObservation(opts.identity, created.observed),
       stagedReason: null,
@@ -225,8 +224,17 @@ export async function tryCreateChangeRequest(opts: {
     branch: opts.branch,
     baseBranch: opts.baseBranch,
     identity: opts.identity,
+    requireUnique: true,
   });
-  if (recovered.state === "found") {
+  if (
+    recovered.state === "found" &&
+    (!opts.expectedHead ||
+      (recovered.pr.headSha === opts.expectedHead &&
+        recovered.pr.headRef === opts.branch &&
+        recovered.pr.base === opts.baseBranch &&
+        (!opts.beforeWrite ||
+          (recovered.pr.title === opts.title && recovered.pr.body === opts.body))))
+  ) {
     return {
       observed: normalizeGithubObservation(opts.identity, recovered.pr),
       stagedReason: null,

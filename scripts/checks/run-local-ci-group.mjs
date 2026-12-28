@@ -11,6 +11,12 @@ const bunScript = (name, env) => run("bun", ["run", name], env);
 const timeout = "60000";
 const coreTimeout = "120000";
 const maxWorkers = process.env.AGENTPLANE_FAST_VITEST_MAX_WORKERS || "4";
+// These suites perform real Git and proof reads. Keep their core budgets but
+// run them outside the concurrent pool in the mandatory runtime wave.
+const serialProofSuites = [
+  "packages/agentplane/src/commands/task/scope-extend.command.test.ts",
+  "packages/agentplane/src/commands/task/completed-projection-recovery.test.ts",
+];
 
 const groups = {
   "docs-schema": () => {
@@ -51,6 +57,7 @@ const groups = {
       "packages/agentplane/src/runner/process-supervision.process-tree.test.ts",
       "--exclude",
       "packages/agentplane/src/runner/usecases/task-run-effect-resolution.test.ts",
+      ...serialProofSuites.flatMap((suite) => ["--exclude", suite]),
       "--pool=forks",
       "--maxWorkers",
       maxWorkers,
@@ -60,8 +67,16 @@ const groups = {
       coreTimeout,
     ]);
   },
-  runtime: () =>
-    run("bunx", [
+  runtime: () => {
+    const failures = [];
+    const runBatch = (args) => {
+      try {
+        run("bunx", args);
+      } catch (error) {
+        failures.push(error);
+      }
+    };
+    runBatch([
       "vitest",
       "run",
       "packages/agentplane/src/commands/evaluator/evaluator-execute.command.test.ts",
@@ -75,7 +90,21 @@ const groups = {
       timeout,
       "--hookTimeout",
       timeout,
-    ]),
+    ]);
+    runBatch([
+      "vitest",
+      "run",
+      ...serialProofSuites,
+      "--pool=forks",
+      "--maxWorkers",
+      "1",
+      "--testTimeout",
+      coreTimeout,
+      "--hookTimeout",
+      coreTimeout,
+    ]);
+    if (failures.length > 0) throw new AggregateError(failures, "Runtime verification failed");
+  },
   cli: () => {
     bunScript("bench:cli:cold:check");
     bunScript("test:critical");

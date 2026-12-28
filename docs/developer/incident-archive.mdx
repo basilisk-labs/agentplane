@@ -4,6 +4,18 @@ Historical registry for workflow incidents that are no longer active.
 
 Active incidents live in `.agentplane/policy/incidents.md`. Move entries here once the repo has a durable mitigation, a shipped repo fix, or an external constraint has been reduced to a documented fallback instead of an active blocker.
 
+## 2026-12-27 0.7.14 Pre-plan Incident Review
+
+The dedicated review covered public base `9d04dcff6b644703bbc9c790855528d143cc6a7f` plus 22 source and test paths (diff SHA-256 `7155102960cea1c4689b0bbf796a2985e8c16d35e4ba79fdb216fe16beb302bc`).
+The active registry contained only its header and field definitions (SHA-256 `cd38073ec68cdff269d0ec9fb16213d7c0ef919ea7c5c85a4368e682fa587361`).
+On isolated tree `87f54f2c1328834b8db3844c7cebf2b0bf8db0db`, the `release:incidents:check` script ran directly as `node scripts/check-release-incidents.mjs` and exited 0 with zero active entries.
+
+Historical advice covered branch replay, artifact ownership, version alignment and verification evidence.
+For `INC-20260821-01`, the fixture waits for checks before teardown. Grant rebasing remains unverified by this change.
+For `INC-20260422-01`, the bounded README cache isolates callers by cloning decoded plain values keyed by exact frontmatter text. Runner prompt caching is unchanged.
+No active entry required a fix, transfer or removal. Historical dispositions remain unchanged.
+This static review and isolated check do not establish final candidate validation, CI or publication.
+
 ## 2026-10-07 0.7.13 Integrated Source Incident Review
 
 Release documentation task `202610070302-Z2RNGT` reviewed the active registry at source baseline
