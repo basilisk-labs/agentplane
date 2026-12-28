@@ -1,6 +1,6 @@
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { mkGitRepoRootWithCommit, writeDefaultConfig } from "@agentplane/testkit";
 import { makeTaskFixture } from "@agentplane/testkit/task";
 import { taskKernel as k } from "@agentplaneorg/core/tasks";
@@ -21,15 +21,6 @@ import { resolveLogicalRepositoryIdentity } from "./execution-authority-context.
 import { createCanonicalTask } from "./kernel-create.js";
 import { cmdVerifyParsed as executeVerify } from "./verify-record.js";
 
-const mocks = vi.hoisted(() => ({ writeJsonStableIfChanged: vi.fn() }));
-vi.mock("../../shared/write-if-changed.js", async (importOriginal) => {
-  const actualUnknown: unknown = await importOriginal();
-  const actual =
-    actualUnknown && typeof actualUnknown === "object"
-      ? (actualUnknown as Record<string, unknown>)
-      : {};
-  return { ...actual, writeJsonStableIfChanged: mocks.writeJsonStableIfChanged };
-});
 async function makeRepo(): Promise<string> {
   const root = await mkGitRepoRootWithCommit();
   await writeDefaultConfig(root);
@@ -37,13 +28,7 @@ async function makeRepo(): Promise<string> {
 }
 
 describe("native no-check verification durability", () => {
-  beforeEach(() => mocks.writeJsonStableIfChanged.mockReset());
   it("projects a native no-check report into a durable assessed verification record", async () => {
-    mocks.writeJsonStableIfChanged.mockImplementation(async (filePath, value) => {
-      await mkdir(path.dirname(String(filePath)), { recursive: true });
-      await writeFile(String(filePath), `${JSON.stringify(value)}\n`, "utf8");
-      return true;
-    });
     const root = await makeRepo();
     const taskId = "202610260100-NC11";
     const ctx = await loadCommandContext({ cwd: root, rootOverride: null });

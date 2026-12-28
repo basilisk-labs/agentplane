@@ -3,6 +3,7 @@ import { cp, mkdir, readFile, realpath, symlink, writeFile } from "node:fs/promi
 import path from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
+import { compactPlanInput } from "../commands/task/create-plan-input.testkit.js";
 
 import {
   cleanGitEnv,
@@ -185,6 +186,57 @@ async function approveCanonicalPlan(binPath: string, root: string, taskId: strin
   );
 }
 
+async function createBranchTaskWithoutHooks() {
+  const bin = await createPseudoInstalledAgentplane();
+  const root = await createSeedRepo();
+  await expectInstalledOk(
+    bin,
+    [
+      "init",
+      "--yes",
+      "--workflow",
+      "branch_pr",
+      "--backend",
+      "local",
+      "--hooks",
+      "false",
+      "--require-plan-approval",
+      "false",
+    ],
+    root,
+  );
+  const plan = compactPlanInput();
+  plan.work_items[0]!.scope_roots = ["result.txt"];
+  const planFile = path.join(await mkTempDir(), "plan.json");
+  await writeFile(planFile, JSON.stringify(plan));
+  const created = await expectInstalledOk(
+    bin,
+    [
+      "task",
+      "create",
+      "Produce a report",
+      "--description",
+      "Write the requested report",
+      "--task-kind",
+      "code",
+      "--mutation-scope",
+      "code",
+      "--scope-root",
+      "result.txt",
+      "--repository-effect",
+      "source_code",
+      "--verify",
+      "node --version",
+      "--plan-file",
+      planFile,
+      "--json",
+    ],
+    root,
+  );
+  const { task_id: taskId } = JSON.parse(created.stdout) as { task_id: string };
+  return { bin, root, taskId };
+}
+
 describe("installed AgentPlane smoke", { timeout: INSTALLED_SMOKE_TIMEOUT_MS }, () => {
   it("exposes the experimental ap agent-mode entrypoint", async () => {
     const binPath = await createPseudoInstalledAgentplane();
@@ -254,6 +306,73 @@ describe("installed AgentPlane smoke", { timeout: INSTALLED_SMOKE_TIMEOUT_MS }, 
       action: { kind: "agent_episode" },
       authority: { role: "EXECUTOR" },
     });
+  });
+
+  it.each(["common", "absolute", "relative", "different", "external"] as const)(
+    "materializes a missing shim only for managed effective worktree hooks (%s)",
+    async (mode) => {
+      const { bin, root, taskId } = await createBranchTaskWithoutHooks();
+      const git = async (...args: string[]) =>
+        execFileAsync("git", args, { cwd: root, env: cleanGitEnv() });
+      const shim = ".agentplane/bin/agentplane";
+      const tracked = await git("ls-tree", "HEAD", shim);
+      expect(tracked.stdout).toBe("");
+      const hooks = path.join(root, ".githooks");
+      if (mode !== "common") {
+        await git("config", "core.hooksPath", mode === "relative" ? ".githooks" : hooks);
+      }
+      await expectInstalledOk(bin, ["hooks", "install"], root);
+      if (mode === "different" || mode === "external") {
+        const other = await mkTempDir();
+        await writeFile(path.join(other, "pre-push"), "# agentplane-hook\n");
+        if (mode === "different") {
+          const config = path.join(other, "linked.cfg");
+          await git("config", "--file", config, "core.hooksPath", other);
+          await git("config", "includeIf.gitdir:**/.git/worktrees/**.path", config);
+        } else {
+          await git("config", "core.hooksPath", other);
+        }
+      }
+      await expectInstalledOk(
+        bin,
+        ["work", "start", taskId, "--agent", "CODER", "--slug", "hooks", "--worktree"],
+        root,
+      );
+      const target = path.join(root, ".agentplane", "worktrees", `${taskId}-hooks`);
+      const effective = await git("-C", target, "rev-parse", "--git-path", "hooks");
+      const source = await git("rev-parse", "--git-path", "hooks");
+      const needsShim = mode === "absolute" || mode === "common";
+      expect(
+        path.resolve(target, effective.stdout.trim()) === path.resolve(root, source.stdout.trim()),
+      ).toBe(needsShim || mode === "external");
+      expect(await pathExists(path.join(target, shim))).toBe(needsShim);
+      if (needsShim) {
+        expect(await readFile(path.join(target, shim), "utf8")).toContain(`INSTALL_BIN='${bin}'`);
+      }
+    },
+  );
+
+  it("advances and reenters a branch_pr worktree without installing disabled hooks", async () => {
+    const { bin, root, taskId } = await createBranchTaskWithoutHooks();
+    const advance = ["task", "advance", taskId, "--agent-json"];
+    const initial = await expectInstalledOk(bin, advance, root);
+    const { action } = JSON.parse(initial.stdout) as {
+      action: { kind: string; must_run_from: string };
+    };
+    expect(action.kind).toBe("external_wait");
+    const target = action.must_run_from;
+    expect(await pathExists(path.join(target, ".agentplane/bin/agentplane"))).toBe(false);
+    expect(await pathExists(path.join(target, ".agentplane/tasks", taskId, "README.md"))).toBe(
+      true,
+    );
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const packet = await expectInstalledOk(bin, advance, target);
+      expect(JSON.parse(packet.stdout)).toMatchObject({
+        task_id: taskId,
+        action: { kind: "agent_episode" },
+        authority: { role: "EXECUTOR" },
+      });
+    }
   });
 
   it("initializes a branch_pr project and seeds worktree hook shims from the installed binary", async () => {

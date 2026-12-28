@@ -516,10 +516,6 @@ export async function prepareHostedIntegrateFixture(opts: {
       : ["remote", "add", "origin", "https://github.com/example/repo.git"],
     { cwd: opts.root, env },
   );
-  await execFileAsync("git", ["remote", "set-url", "--push", "origin", publishRemote], {
-    cwd: opts.root,
-    env,
-  });
   await execFileAsync("git", ["push", "--no-verify", publishRemote, "main:refs/heads/main"], {
     cwd: opts.root,
     env,
@@ -530,37 +526,21 @@ export async function prepareHostedIntegrateFixture(opts: {
     ["git"],
     { cwd: opts.root, env },
   );
-  if (process.platform === "win32") {
-    await writeFile(
-      path.join(transportBin, "git-transport.mjs"),
-      [
-        'import { spawnSync } from "node:child_process";',
-        "const args = process.argv.slice(2);",
-        'if (args.includes("ls-remote")) {',
-        '  const index = args.indexOf("https://github.com/example/repo.git");',
-        `  if (index >= 0) args[index] = ${JSON.stringify(publishRemote)};`,
-        "}",
-        `const result = spawnSync(${JSON.stringify(gitLocations.trim().split(/\r?\n/u)[0])}, args, { stdio: "inherit", env: process.env });`,
-        "if (result.error) throw result.error;",
-        "process.exit(result.status ?? 1);",
-      ].join("\n"),
-    );
-  }
-  const transportLauncher = path.join(
-    transportBin,
-    process.platform === "win32" ? "git.cmd" : "git",
-  );
+  const windows = process.platform === "win32";
+  const transportLauncher = path.join(transportBin, windows ? "git.cmd" : "git");
   const realGit = gitLocations.trim().split(/\r?\n/u)[0]!;
-  // Preserve the provider URL while live Git proof reads the isolated bare repository.
+  // Keep the hosted identity intact. Route only Git transport to the bare fixture.
+  const rule = `url.${publishRemote}.insteadOf=https://github.com/example/repo.git`;
   await writeFile(
     transportLauncher,
-    process.platform === "win32"
-      ? '@echo off\r\nnode "%~dp0\\git-transport.mjs" %*\r\n'
-      : `#!/bin/sh\nif [ "$1" = "ls-remote" ]; then\n  exec ${quoteShellArgument(realGit)} -c ${quoteShellArgument(`url.${publishRemote}.insteadOf=https://github.com/example/repo.git`)} "$@"\nfi\nexec ${quoteShellArgument(realGit)} "$@"\n`,
+    windows
+      ? `@echo off\r\nfor %%c in (push fetch ls-remote) do if "%1"=="%%c" goto transport\r\n"${realGit}" %*\r\nexit /b %errorlevel%\r\n:transport\r\n"${realGit}" -c "${rule}" %*\r\n`
+      : `#!/bin/sh\ncase "$1" in push|fetch|ls-remote) set -- -c ${quoteShellArgument(rule)} "$@" ;; esac\nexec ${quoteShellArgument(realGit)} "$@"\n`,
   );
-  if (process.platform !== "win32") await chmod(transportLauncher, 0o755);
+  if (!windows) await chmod(transportLauncher, 0o755);
   const previousPath = process.env.PATH;
   process.env.PATH = `${transportBin}${path.delimiter}${previousPath ?? ""}`;
+  env.PATH = process.env.PATH;
   testEnvRestorations.push(() => restoreEnvValue("PATH", previousPath));
 
   const previousGhBin = process.env.AGENTPLANE_GH_BIN;

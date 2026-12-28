@@ -230,7 +230,7 @@ describe("runCli pr open flow network gates", { timeout: PR_FLOW_INTEGRATION_TIM
       cwd: root,
       env: cleanGitEnv(),
     });
-    const { fakeBin } = await installFakeGhPrApi({
+    const { fakeBin, logPath } = await installFakeGhPrApi({
       scenarioName: "open-create-failure",
       branch,
       createResponse: {},
@@ -239,31 +239,36 @@ describe("runCli pr open flow network gates", { timeout: PR_FLOW_INTEGRATION_TIM
     const originalPath = process.env.PATH;
     process.env.PATH = `${fakeBin}${path.delimiter}${originalPath ?? ""}`;
 
+    process.env.AGENTPLANE_GH_LOG = logPath;
     const io = captureStdIO();
     try {
-      const code = await runCli([
-        "pr",
-        "open",
-        taskId,
-        "--author",
-        "CODER",
-        "--branch",
-        branch,
-        "--root",
-        root,
-      ]);
-      expect(code).toBe(0);
+      const args = ["pr", "open", taskId, "--author", "CODER", "--branch", branch, "--root", root];
+      const metaPath = path.join(root, ".agentplane", "tasks", taskId, "pr", "meta.json");
+      const readMeta = async () =>
+        JSON.parse(await readFile(metaPath, "utf8")) as {
+          artifact_state?: string;
+          artifact_state_reason?: string;
+          pr_number?: number;
+        };
+      expect(await runCli(args), io.stderr).toBe(0);
       expect(io.stdout).toContain("remote change-request creation failed");
+      const meta = await readMeta();
+      expect(meta.artifact_state).toBe("remote_failed");
+      // Once POST was attempted, a failed command needs reconciliation before retry.
+      expect(meta.artifact_state_reason).toBe(
+        "GitHub create outcome uncertain; reconcile before another attempt",
+      );
+      expect(meta.pr_number).toBeUndefined();
+      expect(await runCli(args)).not.toBe(0);
+      expect(io.stderr).toContain("exact payload reconciliation is required");
+      expect(await readMeta()).toEqual(meta);
+      const log = await readFile(logPath, "utf8");
+      expect(log.split("\n").filter((line) => line.includes('"POST"'))).toHaveLength(1);
     } finally {
       io.restore();
       process.env.PATH = originalPath;
+      delete process.env.AGENTPLANE_GH_LOG;
     }
-
-    const meta = JSON.parse(
-      await readFile(path.join(root, ".agentplane", "tasks", taskId, "pr", "meta.json"), "utf8"),
-    ) as { artifact_state?: string; artifact_state_reason?: string };
-    expect(meta.artifact_state).toBe("remote_failed");
-    expect(meta.artifact_state_reason).toBe("GitHub auth or permissions unavailable");
   });
 
   it("pr open ignores dotenv-injected GitHub tokens when gh auth is otherwise available", async () => {

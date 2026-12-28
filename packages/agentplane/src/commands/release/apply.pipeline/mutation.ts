@@ -28,6 +28,7 @@ import { emitReleaseLine } from "./shared.js";
 async function restoreCompatibilityCandidate(
   candidatePath: string,
   previous: Buffer,
+  previousMode: number,
 ): Promise<void> {
   const temporaryPath = `${candidatePath}.${randomUUID()}.tmp`;
   let temporaryExists = false;
@@ -39,11 +40,13 @@ async function restoreCompatibilityCandidate(
     const handle = await open(
       temporaryPath,
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
-      Number(original.mode & 0o777n),
+      0o600,
     );
     temporaryExists = true;
     try {
       await handle.writeFile(previous);
+      // Creation modes are filtered by umask; restore the saved mode on the open file.
+      await handle.chmod(previousMode);
     } finally {
       await handle.close();
     }
@@ -181,7 +184,11 @@ async function applyReleaseMutation(opts: {
       );
     } catch (error) {
       try {
-        await restoreCompatibilityCandidate(candidatePath, previousCandidate);
+        await restoreCompatibilityCandidate(
+          candidatePath,
+          previousCandidate,
+          candidateStat.mode & 0o777,
+        );
       } catch (rollbackError) {
         throw new AggregateError([error, rollbackError], "Compatibility candidate rollback failed");
       }

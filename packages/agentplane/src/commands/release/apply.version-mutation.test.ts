@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
@@ -453,6 +453,40 @@ describeWhenNotHook(
       if (process.platform !== "win32") {
         const candidateStat = await stat(rejected.candidatePath);
         expect(candidateStat.mode & 0o777).toBe(0o640);
+      }
+
+      for (const failure of ["before-write", "after-write"]) {
+        const failed = await fixture(false);
+        if (process.platform !== "win32") await chmod(failed.candidatePath, 0o640);
+        const originalBytes = await readFile(failed.candidatePath);
+        const originalHead = await execFileAsync("git", ["rev-parse", "HEAD"], {
+          cwd: failed.root,
+        });
+        await writeFile(
+          path.join(failed.root, "scripts/bench/capture-compatibility-candidate.mjs"),
+          "import { chmodSync, writeFileSync } from 'node:fs';\n" +
+            (failure === "after-write"
+              ? "writeFileSync('scripts/baselines/v0.7-compatibility-candidate.json', 'changed');\nchmodSync('scripts/baselines/v0.7-compatibility-candidate.json', 0o600);\n"
+              : "") +
+            "throw new Error('capture failed');\n",
+        );
+        for (let attempt = 0; attempt < 2; attempt++) {
+          await expect(
+            withDryRunReleaseMode(() => runReleaseCommandExecute(failed.state)),
+          ).rejects.toThrow(/capture failed/u);
+          expect(await readFile(failed.candidatePath)).toEqual(originalBytes);
+          if (process.platform !== "win32") {
+            const restoredStat = await stat(failed.candidatePath);
+            expect(restoredStat.mode & 0o777).toBe(0o640);
+          }
+          const restoredHead = await execFileAsync("git", ["rev-parse", "HEAD"], {
+            cwd: failed.root,
+          });
+          expect(restoredHead.stdout).toBe(originalHead.stdout);
+          expect(await readdir(path.dirname(failed.candidatePath))).toEqual([
+            path.basename(failed.candidatePath),
+          ]);
+        }
       }
 
       const linked = await fixture(false);

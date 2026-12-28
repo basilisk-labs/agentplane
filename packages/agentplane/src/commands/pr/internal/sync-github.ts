@@ -1,8 +1,9 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { PrPublicationPayload } from "./auto-commit.js";
 
-import { execFileAsync } from "@agentplaneorg/core/process";
+import { execFileAsync, runProcess } from "@agentplaneorg/core/process";
 import {
   isTransientGhTransportError,
   normalizeGhTransportError,
@@ -14,6 +15,8 @@ import type { GitHostIdentity } from "./git-host-identity.js";
 
 type GithubPullLookupRecord = {
   number?: number;
+  title?: string;
+  body?: string;
   html_url?: string | null;
   state?: string | null;
   merged_at?: string | null;
@@ -21,14 +24,24 @@ type GithubPullLookupRecord = {
   head?: {
     ref?: string | null;
     sha?: string | null;
+    repo?: { full_name?: string | null } | null;
   } | null;
   base?: {
     ref?: string | null;
     sha?: string | null;
+    repo?: { full_name?: string | null } | null;
   } | null;
   mergeable?: boolean | null;
   mergeable_state?: string | null;
 };
+
+function matchesGithubFork(record: GithubPullLookupRecord, identity?: GitHostIdentity): boolean {
+  if (!identity || identity.sourceProject === identity.targetProject) return true;
+  return (
+    record.head?.repo?.full_name === identity.sourceProject &&
+    record.base?.repo?.full_name === identity.targetProject
+  );
+}
 
 function githubBaseBranch(base: string | null | undefined, remote = "origin"): string {
   const value = base?.trim() ?? "";
@@ -51,6 +64,8 @@ export type GithubPrMergeability = {
 };
 
 export type ObservedGithubPr = {
+  title?: string;
+  body?: string;
   prNumber: number;
   prUrl: string | null;
   status: "OPEN" | "CLOSED" | "MERGED";
@@ -180,6 +195,8 @@ function normalizeObservedGithubPr(record: GithubPullLookupRecord): ObservedGith
   const headRef = record.head?.ref?.trim() ?? null;
   const mergeability = normalizeGithubPrMergeability(record);
   return {
+    ...(record.title === undefined ? {} : { title: record.title }),
+    ...(record.body === undefined ? {} : { body: record.body }),
     prNumber: number,
     prUrl,
     status,
@@ -204,15 +221,23 @@ function githubLookupUnavailable(err: unknown): GithubPrLookupResult {
   };
 }
 
-async function runGithubApiJson(gitRoot: string, endpoint: string): Promise<unknown> {
+async function runGithubApiJson(
+  gitRoot: string,
+  endpoint: string,
+  hostname?: string,
+): Promise<unknown> {
   const gh = resolveGhCommand();
   const { stdout } = await withGhTransportRetry(
     () =>
-      execFileAsync(gh.command, [...gh.argsPrefix, "api", endpoint], {
-        cwd: gitRoot,
-        env: ghEnv(),
-        maxBuffer: 10 * 1024 * 1024,
-      }),
+      execFileAsync(
+        gh.command,
+        [...gh.argsPrefix, "api", endpoint, ...(hostname ? ["--hostname", hostname] : [])],
+        {
+          cwd: gitRoot,
+          env: ghEnv(),
+          maxBuffer: 10 * 1024 * 1024,
+        },
+      ),
     { label: `running gh api ${endpoint}` },
   );
   return JSON.parse(stdout) as unknown;
@@ -221,17 +246,21 @@ async function runGithubApiJson(gitRoot: string, endpoint: string): Promise<unkn
 async function observeGithubPrByNumberInRepo(opts: {
   gitRoot: string;
   repo: string;
+  identity?: GitHostIdentity;
+  hostname?: string;
   prNumber: number;
   branch?: string | null;
   baseBranch?: string | null;
 }): Promise<GithubPrLookupResult> {
   const endpoint = `repos/${opts.repo}/pulls/${opts.prNumber}`;
   try {
-    const parsed = await runGithubApiJson(opts.gitRoot, endpoint);
+    const parsed = await runGithubApiJson(opts.gitRoot, endpoint, opts.hostname);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return { state: "unavailable", reason: "GitHub PR lookup returned an invalid payload" };
     }
     const record = parsed as GithubPullLookupRecord;
+    if (!matchesGithubFork(record, opts.identity))
+      return { state: "unavailable", reason: "GitHub PR does not confirm the fork repositories" };
     const observed = normalizeObservedGithubPr(record);
     if (!observed) {
       return { state: "unavailable", reason: "GitHub PR lookup returned an invalid PR record" };
@@ -279,11 +308,20 @@ export async function observeExistingGithubPrByBranch(opts: {
   const endpoint = `repos/${repo}/pulls?${query.toString()}`;
 
   try {
-    const parsed = (await runGithubApiJson(opts.gitRoot, endpoint)) as GithubPullLookupRecord[];
+    const parsed = (await runGithubApiJson(
+      opts.gitRoot,
+      endpoint,
+      opts.identity?.hostname,
+    )) as GithubPullLookupRecord[];
     if (!Array.isArray(parsed)) {
       return { state: "unavailable", reason: "GitHub branch lookup returned a non-array payload" };
     }
     if (parsed.length === 0) return { state: "not_found" };
+    if (parsed.some((record) => !matchesGithubFork(record, opts.identity)))
+      return {
+        state: "unavailable",
+        reason: "GitHub branch lookup does not confirm the fork repositories",
+      };
     const observedRecords = parsed
       .map((record) => normalizeObservedGithubPr(record))
       .filter((record): record is ObservedGithubPr => record !== null);
@@ -298,6 +336,8 @@ export async function observeExistingGithubPrByBranch(opts: {
       return await observeGithubPrByNumberInRepo({
         gitRoot: opts.gitRoot,
         repo,
+        identity: opts.identity,
+        hostname: opts.identity?.hostname,
         prNumber: observed.prNumber,
         branch: opts.branch,
         baseBranch,
@@ -341,6 +381,7 @@ export async function observeExistingGithubPrByNumber(opts: {
   }
   return await observeGithubPrByNumberInRepo({
     ...opts,
+    hostname: opts.identity?.hostname,
     repo,
     baseBranch: githubBaseBranch(opts.baseBranch, opts.identity?.remote),
   });
@@ -373,11 +414,15 @@ export async function tryLookupExistingGithubPrByBranchPrefix(opts: {
   if (!branchPrefix) return null;
 
   try {
-    const parsed = (await runGithubApiJson(opts.gitRoot, endpoint)) as GithubPullLookupRecord[];
+    const parsed = (await runGithubApiJson(
+      opts.gitRoot,
+      endpoint,
+      opts.identity?.hostname,
+    )) as GithubPullLookupRecord[];
     if (!Array.isArray(parsed) || parsed.length === 0) return null;
     for (const record of parsed) {
       const headRef = record.head && "ref" in record.head ? String(record.head.ref ?? "") : "";
-      if (!headRef.startsWith(branchPrefix)) continue;
+      if (!headRef.startsWith(branchPrefix) || !matchesGithubFork(record, opts.identity)) continue;
       const observed = normalizeObservedGithubPr(record);
       if (observed?.status === "OPEN" || observed?.status === "MERGED") return observed;
     }
@@ -443,12 +488,18 @@ export async function tryCreateGithubPr(opts: {
   baseBranch: string | null;
   title: string;
   body: string;
+  expectedHead?: string | null;
+  beforeWrite?: (payload: PrPublicationPayload) => Promise<void>;
   identity?: GitHostIdentity;
 }): Promise<{
   observed: ObservedGithubPr | null;
   stagedReason: string | null;
   artifactState: "remote_staged" | "remote_failed" | null;
 }> {
+  opts = Object.freeze({
+    ...opts,
+    identity: opts.identity ? Object.freeze({ ...opts.identity }) : undefined,
+  });
   const repo = opts.identity?.targetProject ?? (await resolveGithubRepoFromOrigin(opts.gitRoot));
   if (!repo) {
     return {
@@ -466,45 +517,65 @@ export async function tryCreateGithubPr(opts: {
     };
   }
   let payloadDir: string | null = null;
+  let attempted = false;
   try {
-    payloadDir = await mkdtemp(path.join(os.tmpdir(), "agentplane-pr-body-"));
-    const payloadPath = path.join(payloadDir, "payload.json");
-    await writeFile(
-      payloadPath,
-      `${JSON.stringify(
-        {
-          title: opts.title,
-          body: opts.body,
-          head:
-            opts.identity && opts.identity.sourceProject !== opts.identity.targetProject
-              ? `${opts.identity.sourceProject.split("/")[0]}:${opts.branch}`
-              : opts.branch,
-          base: baseBranch,
-        },
-        null,
-        2,
-      )}\n`,
-      "utf8",
-    );
+    const input = `${JSON.stringify({ title: opts.title, body: opts.body, head: opts.identity && opts.identity.sourceProject !== opts.identity.targetProject ? `${opts.identity.sourceProject.split("/")[0]}:${opts.branch}` : opts.branch, base: baseBranch })}\n`;
     const gh = resolveGhCommand();
-    const { stdout } = await withGhTransportRetry(
-      () =>
-        execFileAsync(
-          gh.command,
-          [...gh.argsPrefix, "api", `repos/${repo}/pulls`, "-X", "POST", "--input", payloadPath],
-          {
-            cwd: opts.gitRoot,
-            env: ghEnv(),
-            maxBuffer: 10 * 1024 * 1024,
-          },
-        ),
-      { label: `running gh api repos/${repo}/pulls` },
-    );
-    return {
-      observed: normalizeObservedGithubPr(JSON.parse(stdout) as GithubPullLookupRecord),
-      stagedReason: null,
-      artifactState: null,
-    };
+    const args = [
+      ...gh.argsPrefix,
+      "api",
+      `repos/${repo}/pulls`,
+      ...(opts.identity ? ["--hostname", opts.identity.hostname] : []),
+      "-X",
+      "POST",
+      "--input",
+    ];
+    const env = ghEnv();
+    let stdout: string;
+    if (opts.beforeWrite) {
+      if (!opts.identity) throw new Error("Publication identity unavailable");
+      await opts.beforeWrite({
+        identity: opts.identity,
+        branch: opts.branch,
+        baseBranch: opts.baseBranch,
+        title: opts.title,
+        body: opts.body,
+      });
+      attempted = true;
+      const result = await runProcess({
+        command: gh.command,
+        args: [...args, "-"],
+        cwd: opts.gitRoot,
+        env,
+        input,
+        encoding: "utf8",
+        maxBuffer: 10 * 1024 * 1024,
+      });
+      stdout = result.stdout;
+    } else {
+      // Direct internal callers retain the existing file transport. Native publication always binds stdin.
+      payloadDir = await mkdtemp(path.join(os.tmpdir(), "agentplane-pr-body-"));
+      const payloadPath = path.join(payloadDir, "payload.json");
+      await writeFile(payloadPath, input, { encoding: "utf8", mode: 0o600 });
+      attempted = true;
+      const result = await execFileAsync(gh.command, [...args, payloadPath], {
+        cwd: opts.gitRoot,
+        env,
+        maxBuffer: 10 * 1024 * 1024,
+      });
+      stdout = result.stdout;
+    }
+    const record = JSON.parse(stdout) as GithubPullLookupRecord;
+    const observed = matchesGithubFork(record, opts.identity)
+      ? normalizeObservedGithubPr(record)
+      : null;
+    return observed
+      ? { observed, stagedReason: null, artifactState: null }
+      : {
+          observed: null,
+          stagedReason: "GitHub create outcome uncertain; response has no exact PR proof",
+          artifactState: "remote_failed",
+        };
   } catch (err) {
     if (isMissingRemoteHeadCreateError(err)) {
       return {
@@ -515,7 +586,9 @@ export async function tryCreateGithubPr(opts: {
     }
     return {
       observed: null,
-      stagedReason: summarizeGithubPrCreateFailure(err),
+      stagedReason: attempted
+        ? "GitHub create outcome uncertain; reconcile before another attempt"
+        : summarizeGithubPrCreateFailure(err),
       artifactState: "remote_failed",
     };
   } finally {

@@ -1,3 +1,4 @@
+import type { PrPublicationCheck } from "./auto-commit.js";
 import { resolveReviewedPublicationBase } from "./reviewed-publication-base.js";
 import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
@@ -206,6 +207,8 @@ export async function syncPrArtifacts(opts: {
   branch?: string;
   includeTaskIds?: string[];
   remoteMode?: PrRemoteMode;
+  requirePublicationRemote?: boolean;
+  beforeWrite?: PrPublicationCheck;
   workflowMode?: "direct" | "branch_pr";
   base?: string;
 }): Promise<{
@@ -376,6 +379,8 @@ export async function syncPrArtifacts(opts: {
         const { meta, openOutcome } = await runPrOpenSync(common, {
           author: opts.author,
           remoteMode,
+          requirePublicationRemote: opts.requirePublicationRemote,
+          beforeWrite: opts.beforeWrite,
         });
         emitTraceEvent({
           component: "pr-sync",

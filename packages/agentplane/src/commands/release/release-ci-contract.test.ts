@@ -283,6 +283,73 @@ describe("release CI contract", () => {
     );
   });
 
+  it("runs both proof-heavy suites once in the serial wave with the core budgets", () => {
+    const suites = [
+      "packages/agentplane/src/commands/task/scope-extend.command.test.ts",
+      "packages/agentplane/src/commands/task/completed-projection-recovery.test.ts",
+    ];
+    function observe(group: string, fail: string[] = []) {
+      return spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "--eval",
+          `
+        import cp from "node:child_process";
+        import { syncBuiltinESMExports } from "node:module";
+        const suites = ${JSON.stringify(suites)};
+        cp.execFileSync = (cmd, args) => {
+          if (cmd === "bunx") console.log(JSON.stringify(args));
+          const batch = args.includes(suites[0]) ? "proof" : "runtime";
+          if (${JSON.stringify(fail)}.includes(batch)) throw new Error(batch + " fixture failed");
+        };
+        syncBuiltinESMExports();
+        process.argv[2] = ${JSON.stringify(group)};
+        await import("./scripts/checks/run-local-ci-group.mjs");
+      `,
+        ],
+        { encoding: "utf8" },
+      );
+    }
+    const calls = (group: string) => {
+      const result = observe(group);
+      expect(result.status, result.stderr).toBe(0);
+      return result.stdout
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as string[]);
+    };
+    const core = calls("core");
+    const runtime = calls("runtime");
+    for (const suite of suites) {
+      const serial = runtime.filter((args) => args.includes(suite));
+      expect(serial).toHaveLength(1);
+      const args = serial[0]!;
+      expect(args.slice(0, 2)).toEqual(["vitest", "run"]);
+      expect(args[args.indexOf(suite) - 1]).not.toBe("--exclude");
+      for (const [option, value] of [
+        ["--maxWorkers", "1"],
+        ["--testTimeout", "120000"],
+        ["--hookTimeout", "120000"],
+      ] as const) {
+        expect(args[args.indexOf(option) + 1]).toBe(value);
+      }
+      expect(core).toHaveLength(1);
+      expect(core[0]![core[0]!.indexOf(suite) - 1]).toBe("--exclude");
+    }
+    for (const failures of [["runtime"], ["proof"], ["runtime", "proof"]]) {
+      const failed = observe("runtime", failures);
+      expect(failed.status).not.toBe(0);
+      expect(
+        failed.stdout
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as string[]),
+      ).toEqual(runtime);
+      for (const name of failures) expect(failed.stderr).toContain(name + " fixture failed");
+    }
+  });
+
   it("bounds local CI Vitest subprocesses with an operator-tunable suite timeout", async () => {
     const localCi = await readRootText("scripts/checks/run-local-ci.mjs");
     const localCiGroup = await readRootText("scripts/checks/run-local-ci-group.mjs");

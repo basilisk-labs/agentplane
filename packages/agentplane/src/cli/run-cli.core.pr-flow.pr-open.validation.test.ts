@@ -213,6 +213,7 @@ describe("pr open provider-base publication order", () => {
     const sha = "a".repeat(40);
     const order: string[] = [];
     const ctx = {
+      taskBackend: { getTask: vi.fn().mockResolvedValue({ id: "T-1" }) },
       git: { statusChangedPaths: vi.fn().mockResolvedValue([]) },
       resolvedProject: { gitRoot: "/repo" },
       config: {
@@ -234,7 +235,17 @@ describe("pr open provider-base publication order", () => {
           base_sha: sha,
         },
       } as never),
-      vi.spyOn(artifacts, "maybeAutoCommitTaskPrArtifacts").mockResolvedValue(undefined),
+      vi.spyOn(artifacts, "preparePrPublication").mockResolvedValue(
+        Object.assign(vi.fn().mockResolvedValue(undefined), {
+          reviewed: {
+            head: sha,
+            ref: `refs/heads/${result.meta.branch}`,
+            fetch: identity.targetUrl,
+            push: identity.targetUrl,
+          },
+        }),
+      ),
+      vi.spyOn(artifacts, "maybeAutoCommitTaskPrArtifacts").mockResolvedValue(false),
       vi.spyOn(provider, "resolveChangeRequestIdentity").mockResolvedValue(identity as never),
     ];
     const baseSpy = vi.spyOn(base, "resolveProviderBaseBranch").mockImplementation(() => {
@@ -348,6 +359,10 @@ async function reviewedPublicationFixture(providerAtFrozen = false) {
   const remote = path.join(root, "remote.git");
   // The mock isolates only provider URL discovery. The live ref query uses real Git.
   await reviewedGit(root, "init", "--bare", remote);
+  await reviewedGit(root, "remote", "add", "origin", remote);
+  await mkdir(path.join(root, ".git", "pr"));
+  await writeFile(path.join(root, ".git", "pr", "github-title.txt"), "Title\n");
+  await writeFile(path.join(root, ".git", "pr", "github-body.md"), "Body");
   await reviewedGit(root, "push", remote, `${providerAtFrozen ? old : head}:refs/heads/main`);
   await writeFile(path.join(root, ".git", "info", "exclude"), "remote.git/\n");
   const identity = (await resolveLogicalRepositoryIdentity({
@@ -446,7 +461,7 @@ async function reviewedPublicationFixture(providerAtFrozen = false) {
   });
   expect(reduction.kind).toBe("accepted");
   if (reduction.kind !== "accepted") throw new Error(JSON.stringify(reduction));
-  const current = reduction.aggregate;
+  const current = { ...reduction.aggregate };
   const evidence = {
     binding: {
       task_id: state.id,
@@ -486,6 +501,7 @@ async function reviewedPublicationFixture(providerAtFrozen = false) {
     priority: "high",
     tags: [],
     depends_on: [],
+    verify: [],
     extensions: {
       task_kernel: kernelRecord,
       task_execution_context: { base_ref: old, base_sha: old },
@@ -535,12 +551,23 @@ describe("pr open authenticated reviewed-publication preflight", () => {
     const { cmdPrOpen } = await import("../commands/pr/open.js");
     const order: string[] = [];
     if (scenario === "authority-drift") {
-      f.current.authority_lineage!.at(-1)!.authority.provenance.parent_authority_digest =
-        k.kernelDigest("foreign");
+      const lineage = [...f.current.authority_lineage!];
+      const last = lineage.at(-1)!;
+      lineage[lineage.length - 1] = {
+        ...last,
+        authority: {
+          ...last.authority,
+          provenance: {
+            ...last.authority.provenance,
+            parent_authority_digest: k.kernelDigest("foreign"),
+          },
+        },
+      };
+      f.current.authority_lineage = lineage;
       f.persist();
     }
     if (scenario === "validation-drift") {
-      f.current.final_validation!.status = "FAILED";
+      f.current.final_validation = { ...f.current.final_validation!, status: "FAILED" };
       f.persist();
     }
     if (scenario === "remote-drift") {
@@ -552,7 +579,7 @@ describe("pr open authenticated reviewed-publication preflight", () => {
         primary_task: f.task,
         execution: { selected_mode: "branch_pr", base_ref: f.old, base_sha: f.old },
       } as never),
-      vi.spyOn(artifacts, "maybeAutoCommitTaskPrArtifacts").mockResolvedValue(undefined),
+      vi.spyOn(artifacts, "maybeAutoCommitTaskPrArtifacts").mockResolvedValue(false),
       vi.spyOn(host, "resolveGitHostIdentity").mockResolvedValue({ targetUrl: f.remote } as never),
       vi
         .spyOn(provider, "resolveChangeRequestIdentity")
@@ -564,7 +591,7 @@ describe("pr open authenticated reviewed-publication preflight", () => {
         }
         return {
           meta: { branch: f.options.branch, base: f.head },
-          prDir: path.join(f.root, "pr"),
+          prDir: path.join(f.root, ".git", "pr"),
           resolved: f.command.resolvedProject,
         } as never;
       }),
@@ -639,7 +666,7 @@ describe("pr open immutable base on an advancing canonical branch", () => {
           primary_task: f.task,
           execution: { selected_mode: "branch_pr", base_ref: f.old, base_sha: f.old },
         } as never),
-        vi.spyOn(artifacts, "maybeAutoCommitTaskPrArtifacts").mockResolvedValue(undefined),
+        vi.spyOn(artifacts, "maybeAutoCommitTaskPrArtifacts").mockResolvedValue(false),
         vi.spyOn(provider, "resolveChangeRequestIdentity").mockResolvedValue(identity),
         vi.spyOn(sync, "syncPrArtifacts").mockImplementation(async (opts) => {
           if (opts.remoteMode === "auto") {
@@ -655,7 +682,7 @@ describe("pr open immutable base on an advancing canonical branch", () => {
           }
           return {
             meta: { branch: f.options.branch, base: "main" },
-            prDir: path.join(f.root, "pr"),
+            prDir: path.join(f.root, ".git", "pr"),
             resolved: f.command.resolvedProject,
           } as never;
         }),

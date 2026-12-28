@@ -1,10 +1,51 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { parse as parseYaml } from "yaml";
 
 import { renderTaskDocFromSections, taskDocToSectionMap } from "./task-doc.js";
 import { parseTaskReadme, renderTaskReadme, taskReadmeDocBody } from "./task-readme.js";
 import { kernelDigest } from "./task-kernel/digest.js";
 
+vi.mock("yaml", { spy: true });
+
 describe("task README frontmatter", () => {
+  it("parses identical frontmatter once while isolating caller edits and changed input", () => {
+    const source = "---\nid: test-scope\nitems: [original]\n---\n";
+    vi.mocked(parseYaml).mockClear();
+    const first = parseTaskReadme(source + "first");
+    (first.frontmatter.items as string[]).push("changed");
+    const next = parseTaskReadme(source + "second");
+    expect(next.frontmatter.items).toEqual(["original"]);
+    expect(next.body).toBe("second");
+    expect(parseYaml).toHaveBeenCalledTimes(1);
+    expect(parseTaskReadme(source.replace("original", "replaced")).frontmatter.items).toEqual([
+      "replaced",
+    ]);
+    expect(() => parseTaskReadme(source.replace("[original]", "["))).toThrow();
+    expect(parseTaskReadme(source).frontmatter.items).toEqual(["original"]);
+  });
+  it("preserves nested binary values across independent reads", () => {
+    const source = "---\nitems:\n  - !!binary YWJj\n---\n";
+    const first = parseTaskReadme(source).frontmatter.items as Buffer[];
+    const serialized = JSON.stringify(first);
+    first[0]!.fill(0);
+    const second = parseTaskReadme(source).frontmatter.items as Buffer[];
+    expect(Buffer.isBuffer(second[0])).toBe(true);
+    expect(second[0]!.toString()).toBe("abc");
+    expect(JSON.stringify(second)).toBe(serialized);
+  });
+
+  it("bounds retained inputs and bypasses large documents", () => {
+    const first = "---\nid: oldest\n---\n";
+    parseTaskReadme(first);
+    for (let i = 0; i < 8; i++) parseTaskReadme(`---\nid: different-${i}\n---\n`);
+    vi.mocked(parseYaml).mockClear();
+    parseTaskReadme(first);
+    const large = first + "x".repeat(256 * 1024);
+    parseTaskReadme(large);
+    parseTaskReadme(large);
+    expect(parseYaml).toHaveBeenCalledTimes(3);
+  });
+
   const sample = `---
 id: "202601270905-8V7XF4"
 title: "Define code quality gates + switch toolchain to bun"

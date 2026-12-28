@@ -1,7 +1,21 @@
+import { gitProofEnv } from "@agentplaneorg/core/git";
+import { execFileAsync } from "@agentplaneorg/core/process";
+import type { GitHostIdentity } from "./internal/git-host-identity.js";
 import { gitBranchUpstream, gitProofIsAncestor, gitRevParse } from "../shared/git-ops.js";
 
+export async function readPublicationHead(gitRoot: string, target: string, ref: string) {
+  const { stdout: output } = await execFileAsync("git", ["ls-remote", "--heads", target, ref], {
+    cwd: gitRoot,
+    env: gitProofEnv(),
+  });
+  if (!output) return null;
+  const match = /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\t([^\n]+)\n$/.exec(output);
+  if (match?.[2] !== ref) throw new Error("Ambiguous remote publication head");
+  return match[1];
+}
+
 type ProviderHeadObservation =
-  | { state: "found"; headSha: string | null }
+  | { state: "found"; headSha: string | null; identity?: GitHostIdentity }
   | { state: "not_found" }
   | { state: "unavailable"; reason: string }
   | null;
@@ -48,9 +62,17 @@ export async function resolvePrHeadPublicationStatus(opts: {
     };
   }
 
-  const upstreamRef = await gitBranchUpstream(opts.gitRoot, opts.branch).catch(() => null);
+  // A fork's tracking ref describes the fetch repository, not the published branch.
+  const identity =
+    opts.providerObservation?.state === "found" ? opts.providerObservation.identity : undefined;
+  const fork = identity && identity.sourceProject !== identity.targetProject;
+  const upstreamRef = fork
+    ? `refs/heads/${opts.branch}`
+    : await gitBranchUpstream(opts.gitRoot, opts.branch).catch(() => null);
   const upstreamHeadSha = upstreamRef
-    ? await gitRevParse(opts.gitRoot, [upstreamRef]).catch(() => null)
+    ? fork
+      ? await readPublicationHead(opts.gitRoot, identity.sourceUrl, upstreamRef).catch(() => null)
+      : await gitRevParse(opts.gitRoot, [upstreamRef]).catch(() => null)
     : null;
   const hostedHeadSha =
     opts.providerObservation?.state === "found" ? opts.providerObservation.headSha : null;

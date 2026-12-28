@@ -55,10 +55,80 @@ function expectGithubApiTransport(endpoint: string): void {
   );
 }
 
+const reply = (value: unknown) => ({ stdout: JSON.stringify(value) });
+
 describe("sync-github", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
+
+  it.each([
+    ["author/repo", "upstream/repo", true],
+    ["author/other", "upstream/repo", false],
+    [null, "upstream/repo", false],
+    ["author/repo", "upstream/other", false],
+    ["author/repo", null, false],
+  ] as const)(
+    "checks fork %s into %s on every GitHub observation",
+    async (source, target, valid) => {
+      const opts = {
+        gitRoot: "/repo",
+        branch: "task/T-1/work",
+        baseBranch: "main",
+        identity: {
+          provider: "github" as const,
+          hostname: "github.com",
+          remote: "origin",
+          sourceProject: "author/repo",
+          targetProject: "upstream/repo",
+          sourceUrl: "https://github.com/author/repo.git",
+          targetUrl: "https://github.com/upstream/repo.git",
+        },
+      };
+      const record = {
+        number: 42,
+        state: "open",
+        head: {
+          ref: opts.branch,
+          sha: "a".repeat(40),
+          repo: source ? { full_name: source } : null,
+        },
+        base: { ref: "main", repo: target ? { full_name: target } : null },
+      };
+      const exact = {
+        ...record,
+        head: { ...record.head, repo: { full_name: "author/repo" } },
+        base: { ...record.base, repo: { full_name: "upstream/repo" } },
+      };
+      const state = valid ? "found" : "unavailable";
+      mocks.execFileAsync.mockResolvedValueOnce(reply(record));
+      await expect(
+        observeExistingGithubPrByNumber({ ...opts, prNumber: 42 }),
+      ).resolves.toMatchObject({ state });
+      mocks.execFileAsync.mockResolvedValueOnce(reply([record]));
+      if (valid) mocks.execFileAsync.mockResolvedValueOnce(reply(exact));
+      const calls = mocks.execFileAsync.mock.calls.length;
+      await expect(observeExistingGithubPrByBranch(opts)).resolves.toMatchObject({ state });
+      expect(mocks.execFileAsync).toHaveBeenCalledTimes(calls + (valid ? 2 : 1));
+      mocks.execFileAsync
+        .mockResolvedValueOnce(reply([exact]))
+        .mockResolvedValueOnce(reply(record));
+      await expect(observeExistingGithubPrByBranch(opts)).resolves.toMatchObject({ state });
+      mocks.execFileAsync.mockResolvedValueOnce(reply([record]));
+      const prefixed = await tryLookupExistingGithubPrByBranchPrefix({
+        ...opts,
+        branchPrefix: "task/T-1/",
+      });
+      expect(prefixed?.prNumber).toBe(valid ? 42 : undefined);
+      mocks.execFileAsync.mockResolvedValueOnce(reply(record));
+      const created = await tryCreateGithubPr({ ...opts, title: "title", body: "body" });
+      if (valid) expect(created.observed?.prNumber).toBe(42);
+      else {
+        expect(created).toMatchObject({ observed: null, artifactState: "remote_failed" });
+        expect(created.stagedReason).toContain("create outcome uncertain");
+      }
+    },
+  );
 
   it("persists open and merged PR identity in local metadata", () => {
     const base = {
@@ -88,7 +158,7 @@ describe("sync-github", () => {
       baseBranch: "main",
     });
     expect(observation.state).toBe("unavailable");
-    expect(observation.reason).toMatch(/404|not found/iu);
+    expect("reason" in observation ? observation.reason : undefined).toMatch(/404|not found/iu);
     expectGithubApiTransport("repos/example/repo/pulls/123");
   });
 

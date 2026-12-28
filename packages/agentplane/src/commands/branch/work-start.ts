@@ -1,6 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 
+import { findFrameworkCheckout } from "../../../bin/runtime-context.js";
 import { mapBackendError } from "../../cli/error-map.js";
 import { fileExists } from "../../cli/fs-utils.js";
 import { createCliEmitter } from "../../cli/output.js";
@@ -16,6 +17,7 @@ import { taskExecutionBaseFromExtensions } from "@agentplaneorg/core/tasks";
 import type { TaskData } from "../../backends/task-backend.js";
 import { resolveLogicalRepositoryIdentity } from "../task/execution-authority-context.js";
 import { PolicyEngine } from "../../policy/engine.js";
+import { hasManagedHookFiles } from "../hooks/shared.js";
 import { gitBranchExists, gitCurrentBranch } from "../shared/git-ops.js";
 import { throwIfPolicyDecisionDenied } from "../shared/policy-deny.js";
 import { isPathWithin } from "../shared/path.js";
@@ -315,7 +317,13 @@ export async function cmdWorkStart(opts: {
         repoRoot: resolved.gitRoot,
         worktreePath,
       });
-      await materializeHookShimForWorktree(worktreePath);
+      // The framework also uses the shim as its repo-local CLI, even without hooks.
+      if (
+        findFrameworkCheckout(worktreePath)?.repoRoot === path.resolve(worktreePath) ||
+        (await hasManagedHookFiles(worktreePath, resolved.gitRoot))
+      ) {
+        await materializeHookShimForWorktree(worktreePath);
+      }
     } else {
       if (branchExists) {
         if (currentBranch !== branchName) {

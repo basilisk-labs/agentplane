@@ -1,7 +1,7 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-
+import { execFile } from "node:child_process";
+import { gitEnv } from "@agentplaneorg/core/git";
+import { isDotEnvLoadedKey } from "../../../shared/env.js";
+import type { PrPublicationPayload } from "./auto-commit.js";
 import type {
   ChangeRequestLookupResult,
   ChangeRequestMergeability,
@@ -10,11 +10,14 @@ import type {
 } from "./change-request-model.js";
 import type { GitHostIdentity } from "./git-host-identity.js";
 import { normalizeGlabTransportError, runGlabApiJson } from "./glab-api.js";
+import { withJsonPayload } from "./json-payload.js";
 
 type GitLabProjectRecord = { id?: number | null; path_with_namespace?: string | null };
 
 type GitLabMergeRequestRecord = {
   iid?: number | null;
+  title?: string;
+  description?: string;
   web_url?: string | null;
   state?: string | null;
   merged_at?: string | null;
@@ -161,7 +164,7 @@ function normalizeObservedGitLabMergeRequest(
   const number = Number(record.iid);
   if (!Number.isInteger(number) || number <= 0) return null;
   const state = record.state?.trim().toLowerCase() ?? "";
-  const status =
+  const status: ObservedChangeRequest["status"] | null =
     state === "opened"
       ? "OPEN"
       : state === "merged"
@@ -170,20 +173,23 @@ function normalizeObservedGitLabMergeRequest(
           ? "CLOSED"
           : null;
   if (!status) return null;
-  return {
-    provider: "gitlab",
-    identity,
-    prNumber: number,
-    prUrl: trimmed(record.web_url),
-    status,
-    mergedAt: trimmed(record.merged_at),
-    mergeCommit: firstTrimmed(record.merge_commit_sha, record.squash_commit_sha),
-    base: trimmed(record.target_branch),
-    headSha: firstTrimmed(record.diff_refs?.head_sha, record.sha),
-    baseSha: trimmed(record.diff_refs?.base_sha),
-    headRef: trimmed(record.source_branch),
-    mergeability: normalizeGitLabMergeability(record),
-  };
+  return Object.assign(
+    {
+      provider: "gitlab" as const,
+      identity,
+      prNumber: number,
+      prUrl: trimmed(record.web_url),
+      status,
+      mergedAt: trimmed(record.merged_at),
+      mergeCommit: firstTrimmed(record.merge_commit_sha, record.squash_commit_sha),
+      base: trimmed(record.target_branch),
+      headSha: firstTrimmed(record.diff_refs?.head_sha, record.sha),
+      baseSha: trimmed(record.diff_refs?.base_sha),
+      headRef: trimmed(record.source_branch),
+      mergeability: normalizeGitLabMergeability(record),
+    },
+    { title: record.title, body: record.description },
+  );
 }
 
 function unavailable(error: unknown): ChangeRequestLookupResult {
@@ -366,21 +372,6 @@ function classifyMutationFailure(
   };
 }
 
-async function withPayload<T>(
-  label: string,
-  payload: Record<string, unknown>,
-  run: (payloadPath: string) => Promise<T>,
-): Promise<T> {
-  const directory = await mkdtemp(path.join(os.tmpdir(), `agentplane-${label}-`));
-  const payloadPath = path.join(directory, "payload.json");
-  try {
-    await writeFile(payloadPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-    return await run(payloadPath);
-  } finally {
-    await rm(directory, { recursive: true, force: true }).catch(() => null);
-  }
-}
-
 export async function tryCreateGitLabMr(opts: {
   gitRoot: string;
   identity: GitHostIdentity;
@@ -388,16 +379,36 @@ export async function tryCreateGitLabMr(opts: {
   baseBranch: string | null;
   title: string;
   body: string;
+  expectedHead?: string | null;
+  beforeWrite?: (payload: PrPublicationPayload) => Promise<void>;
 }): Promise<ChangeRequestMutationResult> {
+  opts = Object.freeze({ ...opts, identity: Object.freeze({ ...opts.identity }) });
   const existing = await observeExistingGitLabMrByBranch({
     gitRoot: opts.gitRoot,
     identity: opts.identity,
     branch: opts.branch,
     baseBranch: opts.baseBranch,
   });
-  if (existing.state === "found") {
+  if (
+    existing.state === "found" &&
+    (!opts.expectedHead ||
+      (existing.pr.headSha === opts.expectedHead &&
+        existing.pr.headRef === opts.branch &&
+        existing.pr.base === opts.baseBranch &&
+        (!opts.beforeWrite ||
+          ("title" in existing.pr &&
+            existing.pr.title === opts.title &&
+            "body" in existing.pr &&
+            existing.pr.body === opts.body))))
+  ) {
     return { observed: existing.pr, stagedReason: null, artifactState: null };
   }
+  if (existing.state === "found")
+    return {
+      observed: null,
+      stagedReason: "Existing GitLab MR differs from prepared HEAD",
+      artifactState: "remote_failed",
+    };
   if (existing.state === "unavailable") {
     return { observed: null, stagedReason: existing.reason, artifactState: "remote_failed" };
   }
@@ -409,38 +420,97 @@ export async function tryCreateGitLabMr(opts: {
       artifactState: "remote_staged",
     };
   }
+  let attempted = false;
   try {
     const targetProjectId = await resolveProjectId({
       gitRoot: opts.gitRoot,
       identity: opts.identity,
       project: opts.identity.targetProject,
     });
-    const record = await withPayload(
-      "gitlab-mr",
-      {
-        source_branch: opts.branch,
-        target_branch: baseBranch,
+    const payload = {
+      source_branch: opts.branch,
+      target_branch: baseBranch,
+      title: opts.title,
+      description: opts.body,
+      remove_source_branch: false,
+      ...(opts.identity.sourceProject === opts.identity.targetProject
+        ? {}
+        : { target_project_id: targetProjectId }),
+    };
+    let record: GitLabMergeRequestRecord;
+    if (opts.beforeWrite) {
+      const input = `${JSON.stringify(payload)}\n`;
+      const env = gitEnv();
+      // Match the existing glab transport's exclusion of repository-loaded credentials.
+      for (const key of ["GLAB_TOKEN", "GITLAB_TOKEN"]) if (isDotEnvLoadedKey(key)) delete env[key];
+      await opts.beforeWrite({
+        identity: opts.identity,
+        branch: opts.branch,
+        baseBranch: opts.baseBranch,
         title: opts.title,
-        description: opts.body,
-        remove_source_branch: false,
-        ...(opts.identity.sourceProject === opts.identity.targetProject
-          ? {}
-          : { target_project_id: targetProjectId }),
-      },
-      (payloadPath) =>
-        runGlabApiJson<GitLabMergeRequestRecord>({
+        body: opts.body,
+      });
+      attempted = true;
+      const stdout = await new Promise<string>((resolve, reject) => {
+        const child = execFile(
+          "glab",
+          [
+            "api",
+            "--hostname",
+            opts.identity.hostname,
+            `${projectEndpoint(opts.identity.sourceProject)}/merge_requests`,
+            "--method",
+            "POST",
+            "--header",
+            "Content-Type: application/json",
+            "--input",
+            "-",
+          ],
+          { cwd: opts.gitRoot, env, encoding: "utf8", maxBuffer: 10 * 1024 * 1024 },
+          (error, output, stderr) => {
+            if (error) {
+              const failure: Error = Object.assign(error, { stdout: output, stderr });
+              reject(failure);
+              return;
+            }
+            resolve(output);
+          },
+        );
+        child.stdin?.on("error", () => undefined);
+        child.stdin?.end(input);
+      });
+      record = JSON.parse(stdout) as GitLabMergeRequestRecord;
+    } else {
+      record = await withJsonPayload("gitlab-mr", payload, (payloadPath) => {
+        attempted = true;
+        return runGlabApiJson<GitLabMergeRequestRecord>({
           cwd: opts.gitRoot,
           hostname: opts.identity.hostname,
           endpoint: `${projectEndpoint(opts.identity.sourceProject)}/merge_requests`,
           method: "POST",
           inputPath: payloadPath,
-        }),
-    );
+        });
+      });
+    }
     const observed = normalizeObservedGitLabMergeRequest(opts.identity, record);
-    if (observed) return { observed, stagedReason: null, artifactState: null };
+    if (observed) {
+      if (
+        opts.expectedHead &&
+        (observed.headSha !== opts.expectedHead ||
+          observed.headRef !== opts.branch ||
+          observed.base !== opts.baseBranch ||
+          (opts.beforeWrite && (record.title !== opts.title || record.description !== opts.body)))
+      )
+        return {
+          observed: null,
+          stagedReason: "GitLab create outcome uncertain; response differs from prepared payload",
+          artifactState: "remote_failed",
+        };
+      return { observed, stagedReason: null, artifactState: null };
+    }
     return {
       observed: null,
-      stagedReason: "GitLab MR creation returned an invalid record",
+      stagedReason: "GitLab create outcome uncertain; response has no exact MR proof",
       artifactState: "remote_failed",
     };
   } catch (error) {
@@ -450,10 +520,27 @@ export async function tryCreateGitLabMr(opts: {
       branch: opts.branch,
       baseBranch,
     });
-    if (recovered.state === "found") {
+    if (
+      recovered.state === "found" &&
+      (!opts.expectedHead ||
+        (recovered.pr.headSha === opts.expectedHead &&
+          recovered.pr.headRef === opts.branch &&
+          recovered.pr.base === opts.baseBranch &&
+          (!opts.beforeWrite ||
+            ("title" in recovered.pr &&
+              recovered.pr.title === opts.title &&
+              "body" in recovered.pr &&
+              recovered.pr.body === opts.body))))
+    ) {
       return { observed: recovered.pr, stagedReason: null, artifactState: null };
     }
-    return { observed: null, ...classifyMutationFailure(error) };
+    return attempted
+      ? {
+          observed: null,
+          stagedReason: "GitLab create outcome uncertain; reconcile before another attempt",
+          artifactState: "remote_failed",
+        }
+      : { observed: null, ...classifyMutationFailure(error) };
   }
 }
 
@@ -468,7 +555,7 @@ export async function tryUpdateGitLabMr(opts: {
     return { observed: opts.observed, stagedReason: null, artifactState: null };
   }
   try {
-    const record = await withPayload(
+    const record = await withJsonPayload(
       "gitlab-mr-update",
       {
         title: opts.title,

@@ -43,6 +43,8 @@ async function installGithubPushTransport(opts: {
   advertisedRemoteHead?: string | null;
   raceHead?: string | null;
   sourceRaceHead?: string | null;
+  uncertainSuccess?: boolean;
+  ambiguousObservation?: boolean;
 }): Promise<{ fakeGitBin: string; pushLogPath: string }> {
   const execFileAsync = promisify(execFile);
   const fakeGitBin = await mkdtemp(path.join(os.tmpdir(), "agentplane-github-push-transport-"));
@@ -52,6 +54,7 @@ async function installGithubPushTransport(opts: {
   });
   const advertisedPushUrl = opts.advertisedPushUrl ?? MATCHING_GITHUB_PUSH_URL;
   const pushLogPath = path.join(fakeGitBin, "push.log");
+  await writeFile(pushLogPath, "", "utf8");
   const fakeGitPath = path.join(fakeGitBin, "git");
   await writeFile(
     fakeGitPath,
@@ -69,6 +72,8 @@ async function installGithubPushTransport(opts: {
       `const sourceRaceHead = ${JSON.stringify(opts.sourceRaceHead ?? null)};`,
       `const pushLogPath = ${JSON.stringify(pushLogPath)};`,
       "const args = process.argv.slice(2);",
+      `const uncertainSuccess = ${JSON.stringify(opts.uncertainSuccess ?? false)};`,
+      `const ambiguousObservation = ${JSON.stringify(opts.ambiguousObservation ?? false)};`,
       "if (args[0] === 'remote' && args[1] === 'get-url' && args.at(-1) === 'origin') {",
       "  if (args.includes('--push')) {",
       "    console.log(advertisedPushUrl);",
@@ -79,17 +84,18 @@ async function installGithubPushTransport(opts: {
       "    process.exit(0);",
       "  }",
       "}",
+      "if (ambiguousObservation && args[0] === 'ls-remote') { console.log('a'.repeat(40) + '\\t' + remoteRef + '\\n' + 'b'.repeat(40) + '\\t' + remoteRef); process.exit(0); }",
       "if (advertisedRemoteHead && args[0] === 'ls-remote' && args.includes(remoteRef)) {",
       "  console.log(`${advertisedRemoteHead}\\t${remoteRef}`);",
       "  process.exit(0);",
       "}",
       "if (args[0] === 'push') fs.appendFileSync(pushLogPath, `${JSON.stringify(args)}\\n`);",
-      "if (raceHead && args[0] === 'push' && args.some((arg) => arg.startsWith('--force-with-lease='))) {",
+      "if (raceHead && args[0] === 'push' && args.some((arg) => arg.includes(':refs/heads/'))) {",
       "  const update = spawnSync(realGit, [`--git-dir=${remotePath}`, 'update-ref', remoteRef, raceHead], { stdio: 'inherit', env: process.env });",
       "  if (update.error) throw update.error;",
       "  if ((update.status ?? 1) !== 0) process.exit(update.status ?? 1);",
       "}",
-      "if (sourceRaceHead && args[0] === 'push' && args.some((arg) => arg.startsWith('--force-with-lease='))) {",
+      "if (sourceRaceHead && args[0] === 'push' && args.some((arg) => arg.includes(':refs/heads/'))) {",
       "  const update = spawnSync(realGit, ['update-ref', 'HEAD', sourceRaceHead], { cwd: process.cwd(), stdio: 'inherit', env: process.env });",
       "  if (update.error) throw update.error;",
       "  if ((update.status ?? 1) !== 0) process.exit(update.status ?? 1);",
@@ -97,7 +103,7 @@ async function installGithubPushTransport(opts: {
       "const forwarded = args.map((arg) => arg === advertisedPushUrl ? remotePath : arg);",
       "const result = spawnSync(realGit, forwarded, { stdio: 'inherit', env: process.env });",
       "if (result.error) throw result.error;",
-      "process.exit(result.status ?? 1);",
+      "process.exit(uncertainSuccess && args[0] === 'push' && result.status === 0 ? 1 : (result.status ?? 1));",
       "",
     ].join("\n"),
     "utf8",
@@ -261,7 +267,304 @@ async function setupConstrainedRefspecBranch(): Promise<{
   return { branch, root };
 }
 
+const openPr = { prNumber: 321 };
+const orphanTask = {
+  taskId: "T-LEASE",
+  workflowDir: ".agentplane/tasks",
+  tasksPath: ".agentplane/tasks.json",
+};
+
+async function expectRejectedPublication(
+  fixture: Awaited<ReturnType<typeof setupRewrittenOpenPrBranch>>,
+  target: typeof openPr | typeof orphanTask,
+  expectedHead = fixture.oldHead,
+): Promise<void> {
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${fixture.fakeGitBin}${path.delimiter}${fixture.fakeGhBin}${path.delimiter}${originalPath ?? ""}`;
+  try {
+    await expect(
+      pushTaskBranchUpstreamIfConfigured({
+        gitRoot: fixture.root,
+        branch: fixture.branch,
+        baseBranch: "main",
+        ...target,
+      }),
+    ).rejects.toThrow();
+  } finally {
+    process.env.PATH = originalPath;
+  }
+  await expect(readRemoteHead(fixture.root, fixture.remotePath, fixture.branch)).resolves.toBe(
+    expectedHead,
+  );
+}
+
 describe("PR task branch publication", { timeout: TEST_TIMEOUT_MS }, () => {
+  it("does not publish annotated tags enabled by push.followTags", async () => {
+    const fixture = await setupConstrainedRefspecBranch();
+    const git = (args: string[]) =>
+      promisify(execFile)("git", args, { cwd: fixture.root, env: cleanGitEnv() });
+    await git(["tag", "-a", "private-tag", "-m", "local only"]);
+    await git(["config", "push.followTags", "true"]);
+    await expect(
+      pushTaskBranchUpstreamIfConfigured({ gitRoot: fixture.root, branch: fixture.branch }),
+    ).resolves.toBe(true);
+    const remote = await git(["remote", "get-url", "origin"]).then((result) =>
+      result.stdout.trim(),
+    );
+    expect(await git(["ls-remote", "--tags", remote]).then((result) => result.stdout.trim())).toBe(
+      "",
+    );
+  });
+
+  it.each([
+    ["remote.origin.mirror", "true"],
+    ["push.pushOption", "unexpected-effect"],
+    ["url./unused/.insteadOf", "unused:"],
+    ["url./unused/.pushInsteadOf", "unused:"],
+  ])("rejects unsafe configuration %s before publication", async (key, value) => {
+    const fixture = await setupConstrainedRefspecBranch();
+    const git = (args: string[]) =>
+      promisify(execFile)("git", args, { cwd: fixture.root, env: cleanGitEnv() });
+    const remote = await git(["remote", "get-url", "origin"]).then((result) =>
+      result.stdout.trim(),
+    );
+    await git(["config", key, value]);
+    await expect(
+      pushTaskBranchUpstreamIfConfigured({ gitRoot: fixture.root, branch: fixture.branch }),
+    ).rejects.toThrow("Unsafe publication configuration");
+    expect(await readRemoteHead(fixture.root, remote, fixture.branch)).toBe("");
+  });
+
+  it("does not recursively publish a submodule with configured on-demand pushes", async () => {
+    const fixture = await setupConstrainedRefspecBranch();
+    const git = (args: string[], cwd = fixture.root) =>
+      promisify(execFile)("git", args, { cwd, env: cleanGitEnv() });
+    const sub = await setupConstrainedRefspecBranch();
+    const remote = await git(["remote", "get-url", "origin"], sub.root).then((result) =>
+      result.stdout.trim(),
+    );
+    await git(["push", "origin", `HEAD:refs/heads/${sub.branch}`], sub.root);
+    await git([
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      "-b",
+      sub.branch,
+      remote,
+      "sub",
+    ]);
+    const checkout = path.join(fixture.root, "sub");
+    await configureGitUser(checkout);
+    await git(["commit", "--allow-empty", "-m", "unpublished submodule"], checkout);
+    const unpublished = await git(["rev-parse", "HEAD"], checkout).then((result) =>
+      result.stdout.trim(),
+    );
+    await git(["add", "."]);
+    await git(["commit", "-m", "reference unpublished submodule"]);
+    await git(["config", "push.recurseSubmodules", "on-demand"]);
+    await expect(
+      pushTaskBranchUpstreamIfConfigured({ gitRoot: fixture.root, branch: fixture.branch }),
+    ).resolves.toBe(true);
+    expect(await readRemoteHead(fixture.root, remote, sub.branch)).not.toBe(unpublished);
+  });
+
+  it("never redirects a target with trailing whitespace to a different bare repository", async () => {
+    const fixture = await setupConstrainedRefspecBranch();
+    const git = (args: string[]) =>
+      promisify(execFile)("git", args, { cwd: fixture.root, env: cleanGitEnv() });
+    const parent = await mkdtemp(path.join(os.tmpdir(), "publication-identity-"));
+    const wrong = path.join(parent, "remote.git");
+    const intended = `${wrong} `;
+    await git(["init", "--bare", wrong]);
+    await git(["init", "--bare", intended]);
+    await git(["remote", "set-url", "origin", intended]);
+    await expect(
+      pushTaskBranchUpstreamIfConfigured({ gitRoot: fixture.root, branch: fixture.branch }),
+    ).rejects.toThrow("Ambiguous publication repository");
+    expect(await readRemoteHead(fixture.root, wrong, fixture.branch)).toBe("");
+    expect(await readRemoteHead(fixture.root, intended, fixture.branch)).toBe("");
+  });
+
+  it("does not interpret newlines in unrelated config values as publication settings", async () => {
+    const fixture = await setupConstrainedRefspecBranch();
+    await promisify(execFile)("git", ["config", "test.note", "note\npush.pushoption=forged"], {
+      cwd: fixture.root,
+      env: cleanGitEnv(),
+    });
+    await expect(
+      pushTaskBranchUpstreamIfConfigured({ gitRoot: fixture.root, branch: fixture.branch }),
+    ).resolves.toBe(true);
+  });
+
+  it("rejects multiline target output before publication", async () => {
+    const fixture = await setupConstrainedRefspecBranch();
+    await promisify(execFile)("git", ["remote", "set-url", "origin", "local\nambiguous"], {
+      cwd: fixture.root,
+      env: cleanGitEnv(),
+    });
+    await expect(
+      pushTaskBranchUpstreamIfConfigured({ gitRoot: fixture.root, branch: fixture.branch }),
+    ).rejects.toThrow("Ambiguous publication repository");
+  });
+
+  it("returns false for a local-only branch without a configured remote", async () => {
+    const fixture = await setupConstrainedRefspecBranch();
+    await promisify(execFile)("git", ["remote", "remove", "origin"], {
+      cwd: fixture.root,
+      env: cleanGitEnv(),
+    });
+    await expect(
+      pushTaskBranchUpstreamIfConfigured({ gitRoot: fixture.root, branch: fixture.branch }),
+    ).resolves.toBe(false);
+  });
+
+  it("pins the source on an otherwise publishable branch and rejects a concurrent local change", async () => {
+    const fixture = await setupConstrainedRefspecBranch();
+    const run = promisify(execFile);
+    const git = (args: string[]) => run("git", args, { cwd: fixture.root, env: cleanGitEnv() });
+    const { stdout: pinned } = await git(["rev-parse", "HEAD"]);
+    await git(["commit", "--allow-empty", "-m", "concurrent source"]);
+    const { stdout: changed } = await git(["rev-parse", "HEAD"]);
+    await git(["update-ref", `refs/heads/${fixture.branch}`, pinned.trim()]);
+    const { stdout: remote } = await git(["remote", "get-url", "origin"]);
+    const transport = await installGithubPushTransport({
+      root: fixture.root,
+      remotePath: remote.trim(),
+      branch: fixture.branch,
+      sourceRaceHead: changed.trim(),
+    });
+    const originalPath = process.env.PATH;
+    process.env.PATH = `${transport.fakeGitBin}${path.delimiter}${originalPath ?? ""}`;
+    try {
+      await expect(
+        pushTaskBranchUpstreamIfConfigured({ gitRoot: fixture.root, branch: fixture.branch }),
+      ).rejects.toThrow("Publication identity changed");
+    } finally {
+      process.env.PATH = originalPath;
+    }
+    expect(await readRemoteHead(fixture.root, remote.trim(), fixture.branch)).toBe(pinned.trim());
+    expect(await git(["rev-parse", "HEAD"]).then((result) => result.stdout.trim())).toBe(
+      changed.trim(),
+    );
+    const pushes = await readFile(transport.pushLogPath, "utf8").then((result) =>
+      result
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as string[]),
+    );
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0]).toContain(`${pinned.trim()}:refs/heads/${fixture.branch}`);
+  });
+
+  it.each(["head", "ref", "fetch", "push", "destination", "exact"] as const)(
+    "checks the reviewed Git binding before dispatch: %s",
+    async (kind) => {
+      const { root, branch } = await setupConstrainedRefspecBranch();
+      const run = promisify(execFile);
+      const git = async (...args: string[]) => {
+        const { stdout } = await run("git", args, { cwd: root, env: cleanGitEnv() });
+        return stdout.trim();
+      };
+      const remote = await git("remote", "get-url", "origin");
+      const ref = `refs/heads/${branch}`;
+      const head = await git("rev-parse", "HEAD");
+      const other = await mkdtemp(path.join(os.tmpdir(), "agentplane-other-origin-"));
+      await git("init", "--bare", other);
+      const reviewed = { head, ref, fetch: remote, push: remote };
+      if (kind === "head") await git("commit", "--allow-empty", "-m", "unreviewed");
+      if (kind === "ref") reviewed.ref = "refs/heads/another";
+      if (kind === "fetch" || kind === "push") reviewed[kind] = other;
+      if (kind === "destination") await git("remote", "set-url", "origin", other);
+      const result = pushTaskBranchUpstreamIfConfigured({ gitRoot: root, branch, reviewed });
+      if (kind === "exact") await expect(result).resolves.toBe(true);
+      else await expect(result).rejects.toThrow("Publication identity changed");
+      expect(await readRemoteHead(root, remote, branch)).toBe(kind === "exact" ? head : "");
+      expect(await readRemoteHead(root, other, branch)).toBe("");
+    },
+  );
+
+  it("publishes a fast-forward with hooks and reconciles matching replay without pushing", async () => {
+    const fixture = await setupConstrainedRefspecBranch();
+    const run = promisify(execFile);
+    const git = (args: string[]) => run("git", args, { cwd: fixture.root, env: cleanGitEnv() });
+    const log = path.join(fixture.root, "hook.log");
+    await writeFile(
+      path.join(fixture.root, ".git/hooks/pre-push"),
+      `#!/bin/sh\necho called >> "${log}"\n`,
+      "utf8",
+    );
+    await chmod(path.join(fixture.root, ".git/hooks/pre-push"), 0o755);
+    await pushTaskBranchUpstreamIfConfigured({ gitRoot: fixture.root, branch: fixture.branch });
+    await git(["commit", "--allow-empty", "-m", "fast forward"]);
+    await pushTaskBranchUpstreamIfConfigured({ gitRoot: fixture.root, branch: fixture.branch });
+    const { stdout: remote } = await git(["remote", "get-url", "origin"]);
+    const { stdout: head } = await git(["rev-parse", "HEAD"]);
+    expect(await readRemoteHead(fixture.root, remote.trim(), fixture.branch)).toBe(head.trim());
+    await pushTaskBranchUpstreamIfConfigured({ gitRoot: fixture.root, branch: fixture.branch });
+    expect(await readFile(log, "utf8").then((result) => result.trim().split("\n"))).toHaveLength(2);
+  });
+
+  it("preserves a rejecting pre-push hook and leaves the remote unchanged", async () => {
+    const fixture = await setupConstrainedRefspecBranch();
+    const run = promisify(execFile);
+    const git = (args: string[]) => run("git", args, { cwd: fixture.root, env: cleanGitEnv() });
+    await pushTaskBranchUpstreamIfConfigured({ gitRoot: fixture.root, branch: fixture.branch });
+    const { stdout: remote } = await git(["remote", "get-url", "origin"]);
+    const before = await readRemoteHead(fixture.root, remote.trim(), fixture.branch);
+    await git(["commit", "--allow-empty", "-m", "rejected advance"]);
+    const hook = path.join(fixture.root, ".git/hooks/pre-push");
+    const log = path.join(fixture.root, "rejected.log");
+    await writeFile(hook, `#!/bin/sh\necho rejected >> "${log}"\nexit 1\n`, "utf8");
+    await chmod(hook, 0o755);
+    await expect(
+      pushTaskBranchUpstreamIfConfigured({ gitRoot: fixture.root, branch: fixture.branch }),
+    ).rejects.toThrow();
+    expect(await readRemoteHead(fixture.root, remote.trim(), fixture.branch)).toBe(before);
+    expect(await readFile(log, "utf8").then((result) => result.trim())).toBe("rejected");
+  });
+
+  it.each([false, true])(
+    "reconciles an uncertain successful write or refuses ambiguous proof (%s)",
+    async (ambiguousObservation) => {
+      const fixture = await setupConstrainedRefspecBranch();
+      const run = promisify(execFile);
+      const { stdout: remote } = await run("git", ["remote", "get-url", "origin"], {
+        cwd: fixture.root,
+        env: cleanGitEnv(),
+      });
+      const transport = await installGithubPushTransport({
+        root: fixture.root,
+        remotePath: remote.trim(),
+        branch: fixture.branch,
+        uncertainSuccess: true,
+        ambiguousObservation,
+      });
+      const originalPath = process.env.PATH;
+      process.env.PATH = `${transport.fakeGitBin}${path.delimiter}${originalPath ?? ""}`;
+      try {
+        const publication = pushTaskBranchUpstreamIfConfigured({
+          gitRoot: fixture.root,
+          branch: fixture.branch,
+        });
+        if (ambiguousObservation)
+          await expect(publication).rejects.toThrow("Invalid publication observation");
+        else await expect(publication).resolves.toBe(true);
+      } finally {
+        process.env.PATH = originalPath;
+      }
+      const log = await readFile(transport.pushLogPath, "utf8").then((result) => result.trim());
+      expect(log ? log.split("\n").length : 0).toBe(ambiguousObservation ? 0 : 1);
+      const { stdout: head } = await run("git", ["rev-parse", "HEAD"], {
+        cwd: fixture.root,
+        env: cleanGitEnv(),
+      });
+      expect(await readRemoteHead(fixture.root, remote.trim(), fixture.branch)).toBe(
+        ambiguousObservation ? "" : head.trim(),
+      );
+    },
+  );
+
   it("materializes the tracking ref after publication with a constrained fetch refspec", async () => {
     const fixture = await setupConstrainedRefspecBranch();
     const execFileAsync = promisify(execFile);
@@ -287,33 +590,16 @@ describe("PR task branch publication", { timeout: TEST_TIMEOUT_MS }, () => {
     expect(trackingHeadStdout.trim()).toBe(localHeadStdout.trim());
   });
 
-  it("publishes a rebased existing open PR branch with a ref-scoped observed lease", async () => {
+  it("refuses automatic rewriting of a rebased existing open PR branch", async () => {
     const fixture = await setupRewrittenOpenPrBranch("force-lease-success");
-    const originalPath = process.env.PATH;
-    process.env.PATH = `${fixture.fakeGitBin}${path.delimiter}${fixture.fakeGhBin}${path.delimiter}${originalPath ?? ""}`;
-    try {
-      await expect(
-        pushTaskBranchUpstreamIfConfigured({
-          gitRoot: fixture.root,
-          branch: fixture.branch,
-          baseBranch: "main",
-          prNumber: 321,
-        }),
-      ).resolves.toBe(true);
-    } finally {
-      process.env.PATH = originalPath;
-    }
-
-    await expect(readRemoteHead(fixture.root, fixture.remotePath, fixture.branch)).resolves.toBe(
-      fixture.localHead,
-    );
+    await expectRejectedPublication(fixture, openPr);
     const execFileAsync = promisify(execFile);
     const { stdout: trackingHead } = await execFileAsync(
       "git",
       ["rev-parse", `refs/remotes/origin/${fixture.branch}`],
       { cwd: fixture.root, env: cleanGitEnv() },
     );
-    expect(trackingHead.trim()).toBe(fixture.localHead);
+    expect(trackingHead.trim()).toBe(fixture.oldHead);
   });
 
   it("refuses rewrite publication when the task branch tracks the wrong upstream", async () => {
@@ -323,24 +609,7 @@ describe("PR task branch publication", { timeout: TEST_TIMEOUT_MS }, () => {
       cwd: fixture.root,
       env: cleanGitEnv(),
     });
-    const originalPath = process.env.PATH;
-    process.env.PATH = `${fixture.fakeGitBin}${path.delimiter}${fixture.fakeGhBin}${path.delimiter}${originalPath ?? ""}`;
-    try {
-      await expect(
-        pushTaskBranchUpstreamIfConfigured({
-          gitRoot: fixture.root,
-          branch: fixture.branch,
-          baseBranch: "main",
-          prNumber: 321,
-        }),
-      ).rejects.toThrow();
-    } finally {
-      process.env.PATH = originalPath;
-    }
-
-    await expect(readRemoteHead(fixture.root, fixture.remotePath, fixture.branch)).resolves.toBe(
-      fixture.oldHead,
-    );
+    await expectRejectedPublication(fixture, openPr);
   });
 
   it("does not publish a requested branch when another branch is checked out", async () => {
@@ -378,24 +647,7 @@ describe("PR task branch publication", { timeout: TEST_TIMEOUT_MS }, () => {
       branch: fixture.branch,
       advertisedPushUrl: "git@github.com:other/repo.git",
     });
-    const originalPath = process.env.PATH;
-    process.env.PATH = `${fakeGitBin}${path.delimiter}${fixture.fakeGhBin}${path.delimiter}${originalPath ?? ""}`;
-    try {
-      await expect(
-        pushTaskBranchUpstreamIfConfigured({
-          gitRoot: fixture.root,
-          branch: fixture.branch,
-          baseBranch: "main",
-          prNumber: 321,
-        }),
-      ).rejects.toThrow();
-    } finally {
-      process.env.PATH = originalPath;
-    }
-
-    await expect(readRemoteHead(fixture.root, fixture.remotePath, fixture.branch)).resolves.toBe(
-      fixture.oldHead,
-    );
+    await expectRejectedPublication({ ...fixture, fakeGitBin }, openPr);
     const pushLogText = await readFile(pushLogPath, "utf8");
     expect(pushLogText).not.toContain("--force-with-lease=");
   });
@@ -420,24 +672,7 @@ describe("PR task branch publication", { timeout: TEST_TIMEOUT_MS }, () => {
       ],
       createResponse: {},
     });
-    const originalPath = process.env.PATH;
-    process.env.PATH = `${fixture.fakeGitBin}${path.delimiter}${mismatchedGhBin}${path.delimiter}${originalPath ?? ""}`;
-    try {
-      await expect(
-        pushTaskBranchUpstreamIfConfigured({
-          gitRoot: fixture.root,
-          branch: fixture.branch,
-          baseBranch: "main",
-          prNumber: 321,
-        }),
-      ).rejects.toThrow();
-    } finally {
-      process.env.PATH = originalPath;
-    }
-
-    await expect(readRemoteHead(fixture.root, fixture.remotePath, fixture.branch)).resolves.toBe(
-      fixture.oldHead,
-    );
+    await expectRejectedPublication({ ...fixture, fakeGhBin: mismatchedGhBin }, openPr);
   });
 
   it("refuses rewrite publication for a closed PR", async () => {
@@ -458,24 +693,7 @@ describe("PR task branch publication", { timeout: TEST_TIMEOUT_MS }, () => {
       ],
       createResponse: {},
     });
-    const originalPath = process.env.PATH;
-    process.env.PATH = `${fixture.fakeGitBin}${path.delimiter}${closedGhBin}${path.delimiter}${originalPath ?? ""}`;
-    try {
-      await expect(
-        pushTaskBranchUpstreamIfConfigured({
-          gitRoot: fixture.root,
-          branch: fixture.branch,
-          baseBranch: "main",
-          prNumber: 321,
-        }),
-      ).rejects.toThrow();
-    } finally {
-      process.env.PATH = originalPath;
-    }
-
-    await expect(readRemoteHead(fixture.root, fixture.remotePath, fixture.branch)).resolves.toBe(
-      fixture.oldHead,
-    );
+    await expectRejectedPublication({ ...fixture, fakeGhBin: closedGhBin }, openPr);
   });
 
   it("refuses rewrite publication when no matching PR exists", async () => {
@@ -486,27 +704,10 @@ describe("PR task branch publication", { timeout: TEST_TIMEOUT_MS }, () => {
       existingResponse: [],
       createResponse: {},
     });
-    const originalPath = process.env.PATH;
-    process.env.PATH = `${fixture.fakeGitBin}${path.delimiter}${missingGhBin}${path.delimiter}${originalPath ?? ""}`;
-    try {
-      await expect(
-        pushTaskBranchUpstreamIfConfigured({
-          gitRoot: fixture.root,
-          branch: fixture.branch,
-          baseBranch: "main",
-          prNumber: 321,
-        }),
-      ).rejects.toThrow();
-    } finally {
-      process.env.PATH = originalPath;
-    }
-
-    await expect(readRemoteHead(fixture.root, fixture.remotePath, fixture.branch)).resolves.toBe(
-      fixture.oldHead,
-    );
+    await expectRejectedPublication({ ...fixture, fakeGhBin: missingGhBin }, openPr);
   });
 
-  it("publishes an orphan branch when divergence is confined to the current Task artifacts", async () => {
+  it("refuses automatic orphan rewriting even for current Task artifacts", async () => {
     const fixture = await setupRewrittenOpenPrBranch("orphan-task-artifacts", {
       changedPath: ".agentplane/tasks/T-LEASE/README.md",
     });
@@ -516,28 +717,9 @@ describe("PR task branch publication", { timeout: TEST_TIMEOUT_MS }, () => {
       existingResponse: [],
       createResponse: {},
     });
-    const originalPath = process.env.PATH;
-    process.env.PATH = `${fixture.fakeGitBin}${path.delimiter}${missingGhBin}${path.delimiter}${originalPath ?? ""}`;
-    try {
-      await expect(
-        pushTaskBranchUpstreamIfConfigured({
-          gitRoot: fixture.root,
-          branch: fixture.branch,
-          baseBranch: "main",
-          taskId: "T-LEASE",
-          workflowDir: ".agentplane/tasks",
-          tasksPath: ".agentplane/tasks.json",
-        }),
-      ).resolves.toBe(true);
-    } finally {
-      process.env.PATH = originalPath;
-    }
-
-    await expect(readRemoteHead(fixture.root, fixture.remotePath, fixture.branch)).resolves.toBe(
-      fixture.localHead,
-    );
+    await expectRejectedPublication({ ...fixture, fakeGhBin: missingGhBin }, orphanTask);
     const pushLogText = await readFile(fixture.pushLogPath, "utf8");
-    expect(pushLogText).toContain(
+    expect(pushLogText).not.toContain(
       `--force-with-lease=refs/heads/${fixture.branch}:${fixture.oldHead}`,
     );
     expect(pushLogText).not.toContain('"--force"');
@@ -553,26 +735,7 @@ describe("PR task branch publication", { timeout: TEST_TIMEOUT_MS }, () => {
       existingResponse: [],
       createResponse: {},
     });
-    const originalPath = process.env.PATH;
-    process.env.PATH = `${fixture.fakeGitBin}${path.delimiter}${missingGhBin}${path.delimiter}${originalPath ?? ""}`;
-    try {
-      await expect(
-        pushTaskBranchUpstreamIfConfigured({
-          gitRoot: fixture.root,
-          branch: fixture.branch,
-          baseBranch: "main",
-          taskId: "T-LEASE",
-          workflowDir: ".agentplane/tasks",
-          tasksPath: ".agentplane/tasks.json",
-        }),
-      ).rejects.toThrow();
-    } finally {
-      process.env.PATH = originalPath;
-    }
-
-    await expect(readRemoteHead(fixture.root, fixture.remotePath, fixture.branch)).resolves.toBe(
-      fixture.oldHead,
-    );
+    await expectRejectedPublication({ ...fixture, fakeGhBin: missingGhBin }, orphanTask);
     const pushLogText = await readFile(fixture.pushLogPath, "utf8");
     expect(pushLogText).not.toContain("--force-with-lease=");
   });
@@ -637,26 +800,7 @@ describe("PR task branch publication", { timeout: TEST_TIMEOUT_MS }, () => {
       existingResponse: [providerRecord(321), providerRecord(322)],
       createResponse: {},
     });
-    const originalPath = process.env.PATH;
-    process.env.PATH = `${fixture.fakeGitBin}${path.delimiter}${ambiguousGhBin}${path.delimiter}${originalPath ?? ""}`;
-    try {
-      await expect(
-        pushTaskBranchUpstreamIfConfigured({
-          gitRoot: fixture.root,
-          branch: fixture.branch,
-          baseBranch: "main",
-          taskId: "T-LEASE",
-          workflowDir: ".agentplane/tasks",
-          tasksPath: ".agentplane/tasks.json",
-        }),
-      ).rejects.toThrow();
-    } finally {
-      process.env.PATH = originalPath;
-    }
-
-    await expect(readRemoteHead(fixture.root, fixture.remotePath, fixture.branch)).resolves.toBe(
-      fixture.oldHead,
-    );
+    await expectRejectedPublication({ ...fixture, fakeGhBin: ambiguousGhBin }, orphanTask);
   });
 
   it("refuses orphan branch replacement when fetch and push target different repositories", async () => {
@@ -675,25 +819,9 @@ describe("PR task branch publication", { timeout: TEST_TIMEOUT_MS }, () => {
       branch: fixture.branch,
       advertisedPushUrl: "git@github.com:other/repo.git",
     });
-    const originalPath = process.env.PATH;
-    process.env.PATH = `${fakeGitBin}${path.delimiter}${missingGhBin}${path.delimiter}${originalPath ?? ""}`;
-    try {
-      await expect(
-        pushTaskBranchUpstreamIfConfigured({
-          gitRoot: fixture.root,
-          branch: fixture.branch,
-          baseBranch: "main",
-          taskId: "T-LEASE",
-          workflowDir: ".agentplane/tasks",
-          tasksPath: ".agentplane/tasks.json",
-        }),
-      ).rejects.toThrow();
-    } finally {
-      process.env.PATH = originalPath;
-    }
-
-    await expect(readRemoteHead(fixture.root, fixture.remotePath, fixture.branch)).resolves.toBe(
-      fixture.oldHead,
+    await expectRejectedPublication(
+      { ...fixture, fakeGitBin, fakeGhBin: missingGhBin },
+      orphanTask,
     );
     const pushLogText = await readFile(pushLogPath, "utf8");
     expect(pushLogText).not.toContain("--force-with-lease=");
@@ -715,25 +843,9 @@ describe("PR task branch publication", { timeout: TEST_TIMEOUT_MS }, () => {
       branch: fixture.branch,
       advertisedRemoteHead: "f".repeat(40),
     });
-    const originalPath = process.env.PATH;
-    process.env.PATH = `${fakeGitBin}${path.delimiter}${missingGhBin}${path.delimiter}${originalPath ?? ""}`;
-    try {
-      await expect(
-        pushTaskBranchUpstreamIfConfigured({
-          gitRoot: fixture.root,
-          branch: fixture.branch,
-          baseBranch: "main",
-          taskId: "T-LEASE",
-          workflowDir: ".agentplane/tasks",
-          tasksPath: ".agentplane/tasks.json",
-        }),
-      ).rejects.toThrow();
-    } finally {
-      process.env.PATH = originalPath;
-    }
-
-    await expect(readRemoteHead(fixture.root, fixture.remotePath, fixture.branch)).resolves.toBe(
-      fixture.oldHead,
+    await expectRejectedPublication(
+      { ...fixture, fakeGitBin, fakeGhBin: missingGhBin },
+      orphanTask,
     );
     const pushLogText = await readFile(pushLogPath, "utf8");
     expect(pushLogText).not.toContain("--force-with-lease=");
@@ -777,28 +889,13 @@ describe("PR task branch publication", { timeout: TEST_TIMEOUT_MS }, () => {
       branch: fixture.branch,
       raceHead,
     });
-    const originalPath = process.env.PATH;
-    process.env.PATH = `${fakeGitBin}${path.delimiter}${missingGhBin}${path.delimiter}${originalPath ?? ""}`;
-    try {
-      await expect(
-        pushTaskBranchUpstreamIfConfigured({
-          gitRoot: fixture.root,
-          branch: fixture.branch,
-          baseBranch: "main",
-          taskId: "T-LEASE",
-          workflowDir: ".agentplane/tasks",
-          tasksPath: ".agentplane/tasks.json",
-        }),
-      ).rejects.toThrow();
-    } finally {
-      process.env.PATH = originalPath;
-    }
-
-    await expect(readRemoteHead(fixture.root, fixture.remotePath, fixture.branch)).resolves.toBe(
+    await expectRejectedPublication(
+      { ...fixture, fakeGitBin, fakeGhBin: missingGhBin },
+      orphanTask,
       raceHead,
     );
     const pushLogText = await readFile(pushLogPath, "utf8");
-    expect(pushLogText).toContain(
+    expect(pushLogText).not.toContain(
       `--force-with-lease=refs/heads/${fixture.branch}:${fixture.oldHead}`,
     );
     expect(pushLogText).not.toContain('"--force"');
@@ -835,39 +932,16 @@ describe("PR task branch publication", { timeout: TEST_TIMEOUT_MS }, () => {
       raceHead,
     });
 
-    const originalPath = process.env.PATH;
-    process.env.PATH = `${fakeGitBin}${path.delimiter}${fixture.fakeGhBin}${path.delimiter}${originalPath ?? ""}`;
-    try {
-      await expect(
-        pushTaskBranchUpstreamIfConfigured({
-          gitRoot: fixture.root,
-          branch: fixture.branch,
-          baseBranch: "main",
-          prNumber: 321,
-        }),
-      ).rejects.toThrow();
-    } finally {
-      process.env.PATH = originalPath;
-    }
-
-    await expect(readRemoteHead(fixture.root, fixture.remotePath, fixture.branch)).resolves.toBe(
-      raceHead,
-    );
+    await expectRejectedPublication({ ...fixture, fakeGitBin }, openPr, raceHead);
     const pushLogText = await readFile(pushLogPath, "utf8");
     const pushes = pushLogText
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line) as string[]);
-    const forcePush = pushes.find((args) =>
-      args.some((arg) => arg.startsWith("--force-with-lease=")),
-    );
-    expect(forcePush).toContain(
-      `--force-with-lease=refs/heads/${fixture.branch}:${fixture.oldHead}`,
-    );
-    expect(forcePush).not.toContain("--force");
+    expect(pushes.every((args) => !args.some((arg) => arg.startsWith("--force")))).toBe(true);
   });
 
-  it("publishes the observed source commit when worktree HEAD changes before push", async () => {
+  it("fails closed when source HEAD changes before push", async () => {
     const fixture = await setupRewrittenOpenPrBranch("force-lease-source-race");
     const execFileAsync = promisify(execFile);
     await execFileAsync("git", ["checkout", "-b", "unobserved-source-head", fixture.localHead], {
@@ -894,24 +968,7 @@ describe("PR task branch publication", { timeout: TEST_TIMEOUT_MS }, () => {
       sourceRaceHead,
     });
 
-    const originalPath = process.env.PATH;
-    process.env.PATH = `${fakeGitBin}${path.delimiter}${fixture.fakeGhBin}${path.delimiter}${originalPath ?? ""}`;
-    try {
-      await expect(
-        pushTaskBranchUpstreamIfConfigured({
-          gitRoot: fixture.root,
-          branch: fixture.branch,
-          baseBranch: "main",
-          prNumber: 321,
-        }),
-      ).resolves.toBe(true);
-    } finally {
-      process.env.PATH = originalPath;
-    }
-
-    await expect(readRemoteHead(fixture.root, fixture.remotePath, fixture.branch)).resolves.toBe(
-      fixture.localHead,
-    );
+    await expectRejectedPublication({ ...fixture, fakeGitBin }, openPr);
     const { stdout: finalLocalHeadStdout } = await execFileAsync("git", ["rev-parse", "HEAD"], {
       cwd: fixture.root,
       env: cleanGitEnv(),
@@ -923,10 +980,6 @@ describe("PR task branch publication", { timeout: TEST_TIMEOUT_MS }, () => {
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line) as string[]);
-    const forcePush = pushes.find((args) =>
-      args.some((arg) => arg.startsWith("--force-with-lease=")),
-    );
-    expect(forcePush).toContain(`${fixture.localHead}:refs/heads/${fixture.branch}`);
-    expect(forcePush).not.toContain(`HEAD:refs/heads/${fixture.branch}`);
+    expect(pushes.every((args) => !args.some((arg) => arg.startsWith("--force")))).toBe(true);
   });
 });

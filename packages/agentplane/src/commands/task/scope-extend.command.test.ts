@@ -441,12 +441,27 @@ describe("completed native repair prospective scope admission", { timeout: 120_0
   });
   describe("successive completed-scope admissions", () => {
     let admitted: Awaited<ReturnType<typeof completedScopeFixture>>;
+    let activeCheck: Promise<void> | undefined;
+    // A Vitest timeout does not cancel the underlying Git and proof reads.
+    // Drain them before the outer harness removes the fixture.
+    afterEach(async () => {
+      await activeCheck;
+    });
     beforeEach(async () => {
       admitted = await completedScopeFixture(true, true);
       const result = await invoke(admitted.f.root, admitted.args);
       expect(result.code, result.stdout + result.stderr).toBe(0);
     }, 120_000);
     it("authenticates two admissions and cold Task, main, compact and metadata readers", async () => {
+      activeCheck = verifySuccessiveAdmissions();
+      try {
+        await activeCheck;
+      } finally {
+        activeCheck = undefined;
+      }
+    });
+
+    async function verifySuccessiveAdmissions() {
       const { f, payload, command, before, args } = admitted;
       const next = await invoke(f.root, ["task", "advance", f.id, "--agent-json", "--remote"]);
       expect(next.code, next.stdout + next.stderr).toBe(0);
@@ -522,7 +537,7 @@ describe("completed native repair prospective scope admission", { timeout: 120_0
       expect(proof.completedScopeAdmissionIds(twice)).toHaveLength(2);
       expect(twice.extensions?.task_kernel).toEqual(before.extensions?.task_kernel);
       await checkCompletedScopeColdReaders(command, f.id, before);
-    });
+    }
   });
 });
 

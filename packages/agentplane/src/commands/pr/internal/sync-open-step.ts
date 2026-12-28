@@ -1,3 +1,4 @@
+import type { PrPublicationCheck, PrPublicationPayload } from "./auto-commit.js";
 import path from "node:path";
 import { readFile } from "node:fs/promises";
 
@@ -35,11 +36,17 @@ import { resolveProviderBaseBranch } from "./provider-base.js";
 
 export async function runPrOpenSync(
   common: PrSyncCommonState,
-  opts: { author?: string; remoteMode: PrRemoteMode },
+  opts: {
+    author?: string;
+    remoteMode: PrRemoteMode;
+    requirePublicationRemote?: boolean;
+    beforeWrite?: PrPublicationCheck;
+  },
 ): Promise<{
   meta: PrMeta;
   openOutcome?: PrOpenOutcome;
 }> {
+  const beforeWrite = opts.beforeWrite;
   const diffstat = common.baseBranch
     ? await computePrDiffstat({
         gitRoot: common.resolved.gitRoot,
@@ -50,6 +57,7 @@ export async function runPrOpenSync(
       })
     : "";
   let identity: GitHostIdentity | null = null;
+  let remoteFailure: string | undefined;
   let identityFailure: string | null = null;
   try {
     identity = await resolveChangeRequestIdentity({
@@ -59,6 +67,12 @@ export async function runPrOpenSync(
     });
   } catch (error) {
     if (common.existingMeta?.provider) throw error;
+    if (
+      opts.requirePublicationRemote &&
+      error instanceof CliError &&
+      error.context?.reason_code === "git_host_remote_ambiguous"
+    )
+      remoteFailure = error.message;
     identityFailure = error instanceof Error ? error.message : String(error);
   }
   const providerBase =
@@ -112,14 +126,52 @@ export async function runPrOpenSync(
       diffstat,
     }),
   });
+  const preparedPayload = identity
+    ? JSON.stringify({
+        identity: { ...identity },
+        branch: common.branch,
+        baseBranch: providerBase,
+        title: githubTitle,
+        body: githubBody,
+      })
+    : null;
+  const checkProviderWrite = async (payload: PrPublicationPayload) => {
+    if (!preparedPayload || JSON.stringify(payload) !== preparedPayload)
+      throw new Error("Publication provider payload changed");
+    await beforeWrite!(true, payload);
+  };
+  const uncertainCreate = common.existingMeta?.artifact_state_reason?.includes(
+    "create outcome uncertain",
+  );
   const observedChangeRequest = identity
     ? await observeExistingChangeRequestByBranch({
         gitRoot: common.resolved.gitRoot,
         branch: common.branch,
         baseBranch: providerBase,
+        ...(uncertainCreate ? { requireUnique: true } : {}),
         identity,
-      }).then((result) => (result.state === "found" ? result.pr : null))
+      }).then((result) => {
+        if (result.state === "unavailable" && opts.remoteMode !== "sync-only")
+          throw new Error("Provider observation is unavailable; publication is not safe to retry");
+        return result.state === "found" ? result.pr : null;
+      })
     : null;
+  const uncertainProof = observedChangeRequest as {
+    headSha?: unknown;
+    headRef?: unknown;
+    base?: unknown;
+    title?: unknown;
+    body?: unknown;
+  } | null;
+  if (
+    uncertainCreate &&
+    (uncertainProof?.headSha !== common.headSha ||
+      uncertainProof?.headRef !== common.branch ||
+      uncertainProof?.base !== providerBase ||
+      uncertainProof?.title !== githubTitle ||
+      uncertainProof?.body !== githubBody)
+  )
+    throw new Error("Provider create outcome uncertain; exact payload reconciliation is required");
   if (observedChangeRequest) {
     if (shouldPersistObservedChangeRequestIdentity(observedChangeRequest)) {
       nextMeta = buildObservedChangeRequestMeta({
@@ -136,6 +188,13 @@ export async function runPrOpenSync(
       message: formatChangeRequestLink(observedChangeRequest, "linked to"),
       artifactState: "open",
     };
+  } else if (remoteFailure) {
+    // Persist the failed hosted preflight before returning the Git error.
+    nextMeta = withPrArtifactLifecycleState(
+      nextMeta,
+      { kind: "remote_failed", reason: remoteFailure },
+      common.now,
+    );
   } else if (opts.remoteMode === "sync-only") {
     openOutcome = linkedExistingOutcome ?? {
       action: "sync-only",
@@ -143,6 +202,9 @@ export async function runPrOpenSync(
       artifactState: "open",
     };
   } else {
+    if (uncertainCreate)
+      throw new Error("Provider create outcome uncertain; reconcile before another attempt");
+    if (identity && !common.headSha) throw new Error("Prepared publication HEAD is unavailable");
     const createdChangeRequest = identity
       ? await tryCreateChangeRequest({
           gitRoot: common.resolved.gitRoot,
@@ -151,6 +213,8 @@ export async function runPrOpenSync(
           title: githubTitle,
           body: githubBody,
           identity,
+          expectedHead: common.headSha,
+          beforeWrite: beforeWrite ? checkProviderWrite : undefined,
         })
       : {
           observed: null,
@@ -239,5 +303,12 @@ export async function runPrOpenSync(
   await writeTextIfChanged(common.reviewPath, nextReview);
   await writeTextIfChanged(common.githubTitlePath, `${githubTitle}\n`);
   await writeTextIfChanged(common.githubBodyPath, nextGithubBody);
+  if (remoteFailure) {
+    throw new CliError({
+      exitCode: exitCodeForError("E_GIT"),
+      code: "E_GIT",
+      message: `PR publication left uncommitted task artifacts: ${remoteFailure}`,
+    });
+  }
   return { meta: nextMeta, openOutcome };
 }

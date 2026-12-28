@@ -68,17 +68,41 @@ function splitFrontmatter(markdown: string): { frontmatterText: string | null; b
   return { frontmatterText: match[1] ?? null, body };
 }
 
+// Reuse only decoding. Each reader still observes the file and validates its own copy.
+const recentFrontmatter = new Map<string, Record<string, unknown>>();
+const maxCachedReadmes = 8;
+const maxCachedCharacters = 256 * 1024;
+
+// Explicit YAML tags can produce Buffer or other values whose prototype would
+// change under structuredClone. Walk aliases only once, including cycles.
+function hasPlainValues(value: unknown, seen = new Set<object>()): boolean {
+  if (value === null || typeof value !== "object" || seen.has(value)) return true;
+  if (!Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype) return false;
+  seen.add(value);
+  return Object.values(value).every((item) => hasPlainValues(item, seen));
+}
+
 export function parseTaskReadme(markdown: string): ParsedTaskReadme {
   const { frontmatterText, body } = splitFrontmatter(markdown);
   if (frontmatterText == null) {
     throw new Error("Task README is missing YAML frontmatter");
   }
 
+  const cacheable = markdown.length <= maxCachedCharacters;
+  const cached = cacheable ? recentFrontmatter.get(frontmatterText) : undefined;
+  if (cached) return { frontmatter: structuredClone(cached), body };
+
   const parsed = parseYaml(frontmatterText) as unknown;
   if (!isRecord(parsed)) {
     throw new TypeError("Task README frontmatter must be a YAML mapping");
   }
 
+  if (cacheable && hasPlainValues(parsed)) {
+    if (recentFrontmatter.size >= maxCachedReadmes) {
+      recentFrontmatter.delete(recentFrontmatter.keys().next().value!);
+    }
+    recentFrontmatter.set(frontmatterText, structuredClone(parsed));
+  }
   return { frontmatter: parsed, body };
 }
 

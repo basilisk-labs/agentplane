@@ -10,7 +10,11 @@ export { HOOK_SHIM_MARKER as SHIM_MARKER } from "../shared/hook-shim-template.js
 export const HOOK_NAMES = ["commit-msg", "pre-commit", "pre-push", "post-merge"] as const;
 export type HookName = (typeof HOOK_NAMES)[number];
 
-export async function resolveGitHooksDir(cwd: string): Promise<string> {
+export function resolveGitHooksDir(cwd: string): Promise<string> {
+  return resolveHooksDir(cwd);
+}
+
+async function resolveHooksDir(cwd: string, sourceRoot?: string): Promise<string> {
   const repoRoot = await gitRevParse(cwd, ["--show-toplevel"]);
   const commonDirRaw = await gitRevParse(cwd, ["--git-common-dir"]);
   const hooksRaw = await gitRevParse(cwd, ["--git-path", "hooks"]);
@@ -23,6 +27,8 @@ export async function resolveGitHooksDir(cwd: string): Promise<string> {
   const resolvedRoot = path.resolve(repoRoot);
 
   if (!isPathWithin(resolvedRoot, hooksDir) && !isPathWithin(commonDir, hooksDir)) {
+    // A linked worktree can inherit the source checkout's absolute core.hooksPath.
+    if (sourceRoot && hooksDir === (await resolveGitHooksDir(sourceRoot))) return hooksDir;
     throw new CliError({
       exitCode: 5,
       code: "E_GIT",
@@ -47,4 +53,19 @@ export async function fileIsManaged(filePath: string, marker: string): Promise<b
   } catch {
     return false;
   }
+}
+
+export async function hasManagedHookFiles(repoRoot: string, sourceRoot?: string): Promise<boolean> {
+  let hooksDir: string;
+  try {
+    hooksDir = await resolveHooksDir(repoRoot, sourceRoot);
+  } catch {
+    return false;
+  }
+
+  for (const hook of HOOK_NAMES) {
+    const hookPath = path.join(hooksDir, hook);
+    if (await fileIsManaged(hookPath, HOOK_MARKER)) return true;
+  }
+  return false;
 }

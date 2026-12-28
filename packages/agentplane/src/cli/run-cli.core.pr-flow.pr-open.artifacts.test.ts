@@ -92,6 +92,8 @@ describe("runCli pr open flow artifacts", { timeout: PR_FLOW_INTEGRATION_TIMEOUT
       ioTask.restore();
     }
 
+    const git = promisify(execFile);
+    const before = await git("git", ["rev-parse", "HEAD"], { cwd: root });
     const io = captureStdIO();
     try {
       const code = await runCli([
@@ -106,12 +108,15 @@ describe("runCli pr open flow artifacts", { timeout: PR_FLOW_INTEGRATION_TIMEOUT
         root,
       ]);
       expect(code, io.stderr).toBe(5);
+      expect(io.stderr).toContain("[E_GIT]");
       expect(io.stdout).not.toContain("✅ pr open");
       expect(io.stderr).toContain("PR publication left uncommitted task artifacts");
     } finally {
       io.restore();
     }
 
+    const after = await git("git", ["rev-parse", "HEAD"], { cwd: root });
+    expect(after.stdout).toBe(before.stdout);
     const prArtifacts = branchPrArtifactFixture(root, taskId);
     const meta = await prArtifacts.readMeta<{
       task_id?: string;
@@ -289,6 +294,18 @@ describe("runCli pr open flow artifacts", { timeout: PR_FLOW_INTEGRATION_TIMEOUT
     await execFileAsync("git", ["add", "."], { cwd: root });
     await execFileAsync("git", ["commit", "-m", "task branch change"], { cwd: root });
 
+    await execFileAsync("git", ["remote", "add", "origin", "https://github.com/example/repo.git"], {
+      cwd: root,
+      env: cleanGitEnv(),
+    });
+    const publishRemote = await configurePushableOrigin(root);
+    const { fakeBin } = await installFakeGhPrLookup({
+      scenarioName: "open-existing-diffstat",
+      branch,
+      publishRemote,
+    });
+    const originalPath = process.env.PATH;
+    process.env.PATH = `${fakeBin}${path.delimiter}${originalPath ?? ""}`;
     const io = captureStdIO();
     try {
       const code = await runCli([
@@ -302,10 +319,11 @@ describe("runCli pr open flow artifacts", { timeout: PR_FLOW_INTEGRATION_TIMEOUT
         "--root",
         root,
       ]);
-      expect(code).toBe(0);
+      expect(code, io.stderr).toBe(0);
       expect(io.stdout).toContain("✅ pr open");
     } finally {
       io.restore();
+      process.env.PATH = originalPath;
     }
 
     const prArtifacts = branchPrArtifactFixture(root, taskId);
