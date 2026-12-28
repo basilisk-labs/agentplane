@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  assertM01InstallLock,
   readM01ProductArtifact,
   summarizeCodexJsonl,
   validateM01Authority,
@@ -125,6 +126,27 @@ test("binds live authority to the exact campaign", () => {
   assert.equal(validateM01Authority(manifest, receipt.path).status, "approved");
   manifest.runs.pop();
   assert.throws(() => validateM01Authority(manifest, receipt.path), /does not authorize/u);
+});
+
+test("M01 accepts independent locks but keeps both pilots and equivalent JSON offline", () => {
+  const original = readFileSync(
+    path.resolve(
+      import.meta.dirname,
+      "../baselines/m01-0.7.9-token-pilot-v1/previous-runtime/package-lock.json",
+    ),
+  );
+  const reordered = Object.fromEntries(Object.entries(JSON.parse(original)).toReversed());
+  const independent = Buffer.from('{"name":"synthetic","lockfileVersion":3,"packages":{}}');
+  const digest = sha256(independent);
+  for (const id of ["M01-0.7.9-token-pilot-v1", "M01-0.7.9-token-pilot-v2"]) {
+    assert.throws(() => assertM01InstallLock(id, independent, digest), /offline evidence/u);
+  }
+  const whitespace = Buffer.from(JSON.stringify(JSON.parse(original)));
+  for (const bytes of [original, whitespace, Buffer.from(JSON.stringify(reordered))]) {
+    assert.throws(() => assertM01InstallLock("new", bytes, sha256(bytes)), /offline evidence/u);
+  }
+  assert.throws(() => assertM01InstallLock("new", independent, sha256(original)), /pinned digest/u);
+  assert.doesNotThrow(() => assertM01InstallLock("new", independent, digest));
 });
 
 test("pins the product descriptor and its runtime source identity", () => {

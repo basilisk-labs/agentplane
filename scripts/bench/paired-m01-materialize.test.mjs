@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import childProcess from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { runM01LiveCampaign } from "./paired-live-codex-launcher.mjs";
 import { materializeM01Campaign } from "./paired-m01-materialize.mjs";
 
 function executable(root, name) {
@@ -13,8 +16,9 @@ function executable(root, name) {
   return filePath;
 }
 
-test("materializes a pinned five-pair token campaign", () => {
+function fixture(t) {
   const root = mkdtempSync(path.join(os.tmpdir(), "agentplane-m01-materialize-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const outputRoot = path.join(root, "output");
   const previousRuntimeRoot = path.join(root, "previous");
   mkdirSync(previousRuntimeRoot);
@@ -49,6 +53,11 @@ test("materializes a pinned five-pair token campaign", () => {
     previousRuntimeRoot,
   });
 
+  return { manifest, root, authorityPath };
+}
+
+test("materializes a pinned five-pair token campaign", (t) => {
+  const { manifest } = fixture(t);
   assert.equal(manifest.runs.length, 15);
   assert.equal(manifest.campaign_id, "M01-test-v2");
   assert.equal(new Set(manifest.runs.map((run) => run.pair_id)).size, 5);
@@ -57,4 +66,32 @@ test("materializes a pinned five-pair token campaign", () => {
   assert.equal(manifest.constants.network, "deny");
   assert.ok(manifest.runs.every((run) => run.transport === "external"));
   assert.ok(readFileSync(manifest.target.repository_path).length > 0);
+});
+
+test("M01 rejects missing or mismatched authority before runtime setup", async (t) => {
+  const runner = t.mock.method(childProcess, "execFileSync", (command, args) => {
+    if (command !== "git") throw new Error("Unexpected command");
+    if (args[0] === "bundle") writeFileSync(args[2], "synthetic");
+    return "a".repeat(40);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    runner.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const { manifest, root, authorityPath } = fixture(t);
+  runner.mock.resetCalls();
+  const options = { outputPath: path.join(root, "result.json"), authorityPath };
+  await assert.rejects(
+    runM01LiveCampaign(manifest, { ...options, outputPath: path.join(root, "absent", "out") }),
+    /does not authorize/u,
+  );
+  await assert.rejects(runM01LiveCampaign(manifest, options), /does not authorize/u);
+  writeFileSync(authorityPath, "changed");
+  await assert.rejects(runM01LiveCampaign(manifest, options), /pinned digest/u);
+  await assert.rejects(
+    runM01LiveCampaign(manifest, { ...options, authorityPath: path.join(root, "missing") }),
+    /regular non-symlink/u,
+  );
+  assert.equal(runner.mock.callCount(), 0);
 });
