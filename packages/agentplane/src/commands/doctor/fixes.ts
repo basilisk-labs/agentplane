@@ -3,13 +3,7 @@ import path from "node:path";
 
 import { RUNTIME_GITIGNORE_LINES } from "../../runtime/shared/runtime-artifacts.js";
 import { cmdHooksInstall, collectHooksInstallConflicts } from "../hooks/install.js";
-import {
-  fileIsManaged,
-  HOOK_MARKER,
-  HOOK_NAMES,
-  resolveGitHooksDir,
-  SHIM_MARKER,
-} from "../hooks/shared.js";
+import { fileIsManaged, hasManagedHookFiles, SHIM_MARKER } from "../hooks/shared.js";
 import { loadCommandContext } from "../shared/task-backend.js";
 
 export async function safeFixGitignore(
@@ -60,21 +54,6 @@ async function pathExists(absPath: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-async function hasManagedHookFiles(repoRoot: string): Promise<boolean> {
-  let hooksDir: string;
-  try {
-    hooksDir = await resolveGitHooksDir(repoRoot);
-  } catch {
-    return false;
-  }
-
-  for (const hook of HOOK_NAMES) {
-    const hookPath = path.join(hooksDir, hook);
-    if ((await pathExists(hookPath)) && (await fileIsManaged(hookPath, HOOK_MARKER))) return true;
-  }
-  return false;
 }
 
 export async function safeFixManagedHooks(

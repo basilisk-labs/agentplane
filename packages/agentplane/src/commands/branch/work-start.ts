@@ -16,6 +16,7 @@ import { taskExecutionBaseFromExtensions } from "@agentplaneorg/core/tasks";
 import type { TaskData } from "../../backends/task-backend.js";
 import { resolveLogicalRepositoryIdentity } from "../task/execution-authority-context.js";
 import { PolicyEngine } from "../../policy/engine.js";
+import { hasManagedHookFiles } from "../hooks/shared.js";
 import { gitBranchExists, gitCurrentBranch } from "../shared/git-ops.js";
 import { throwIfPolicyDecisionDenied } from "../shared/policy-deny.js";
 import { isPathWithin } from "../shared/path.js";
@@ -315,7 +316,9 @@ export async function cmdWorkStart(opts: {
         repoRoot: resolved.gitRoot,
         worktreePath,
       });
-      await materializeHookShimForWorktree(worktreePath);
+      if (await hasManagedHookFiles(worktreePath, resolved.gitRoot)) {
+        await materializeHookShimForWorktree(worktreePath);
+      }
     } else {
       if (branchExists) {
         if (currentBranch !== branchName) {
