@@ -189,6 +189,18 @@ function plan(changedFiles: string[], options: { headRef?: string } = {}) {
 }
 
 describe("GitHub CI capability planning", () => {
+  it.each(["pull_request", "push"])(
+    "requires full verification for dependency patches on %s",
+    (eventName) => {
+      const result = buildGithubCiCapabilityPlan({
+        eventName,
+        changedFiles: ["patches/lefthook@2.3.3.patch"],
+      });
+      expect(result.route).toBe("full-fast");
+      expect(result.expected_jobs).toContain("verify-contract");
+    },
+  );
+
   it("bounds job outputs for a large plan without losing aggregate gate requirements", () => {
     const repo = mkdtempSync(path.join(os.tmpdir(), "agentplane-ci-output-"));
     try {

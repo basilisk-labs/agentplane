@@ -173,6 +173,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-bun-
       - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Check Lefthook patch and hook installation
+        run: node --test scripts/workflow/postinstall-hooks.test.mjs
       - name: Format (check)
         run: bun run format:check
       - name: Schemas (check)

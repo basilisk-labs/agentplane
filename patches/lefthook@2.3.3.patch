@@ -1,0 +1,27 @@
+diff --git a/postinstall.js b/postinstall.js
+--- a/postinstall.js
++++ b/postinstall.js
+@@ -1,22 +1 @@
+-const { spawnSync } = require("child_process");
+-const { getExePath } = require("./get-exe");
+-
+-function install() {
+-  const isEnabled = (value) => value && value !== "0" && value !== "false";
+-  if (isEnabled(process.env.CI) && !isEnabled(process.env.LEFTHOOK)) {
+-    return
+-  }
+-
+-  spawnSync(getExePath(), ["install"], {
+-    cwd: process.env.INIT_CWD || process.cwd(),
+-    stdio: "inherit",
+-  });
+-}
+-
+-try {
+-  install();
+-} catch (e) {
+-  console.warn(
+-    "'lefthook install' command failed. Try running it manually.\n" + e,
+-  );
+-}
++// AgentPlane installs hooks from the root postinstall after checking ownership.
