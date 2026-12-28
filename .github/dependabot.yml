@@ -28,9 +28,22 @@ updates:
       - "dependencies"
       - "javascript"
     groups:
-      root-dependencies:
+      root-dev-dependencies:
         patterns:
-          - "*"
+          - "@types/node"
+          - "@typescript-eslint/eslint-plugin"
+          - "@typescript-eslint/parser"
+          - "@vitest/coverage-v8"
+          - "dependency-cruiser"
+          - "eslint"
+          - "eslint-config-prettier"
+          - "eslint-import-resolver-typescript"
+          - "eslint-plugin-n"
+          - "globals"
+          - "lefthook"
+          - "prettier"
+          - "turbo"
+          - "vitest"
         update-types:
           - "minor"
           - "patch"
