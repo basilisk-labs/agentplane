@@ -24,14 +24,24 @@ type GithubPullLookupRecord = {
   head?: {
     ref?: string | null;
     sha?: string | null;
+    repo?: { full_name?: string | null } | null;
   } | null;
   base?: {
     ref?: string | null;
     sha?: string | null;
+    repo?: { full_name?: string | null } | null;
   } | null;
   mergeable?: boolean | null;
   mergeable_state?: string | null;
 };
+
+function matchesGithubFork(record: GithubPullLookupRecord, identity?: GitHostIdentity): boolean {
+  if (!identity || identity.sourceProject === identity.targetProject) return true;
+  return (
+    record.head?.repo?.full_name === identity.sourceProject &&
+    record.base?.repo?.full_name === identity.targetProject
+  );
+}
 
 function githubBaseBranch(base: string | null | undefined, remote = "origin"): string {
   const value = base?.trim() ?? "";
@@ -236,6 +246,7 @@ async function runGithubApiJson(
 async function observeGithubPrByNumberInRepo(opts: {
   gitRoot: string;
   repo: string;
+  identity?: GitHostIdentity;
   hostname?: string;
   prNumber: number;
   branch?: string | null;
@@ -248,6 +259,8 @@ async function observeGithubPrByNumberInRepo(opts: {
       return { state: "unavailable", reason: "GitHub PR lookup returned an invalid payload" };
     }
     const record = parsed as GithubPullLookupRecord;
+    if (!matchesGithubFork(record, opts.identity))
+      return { state: "unavailable", reason: "GitHub PR does not confirm the fork repositories" };
     const observed = normalizeObservedGithubPr(record);
     if (!observed) {
       return { state: "unavailable", reason: "GitHub PR lookup returned an invalid PR record" };
@@ -304,6 +317,11 @@ export async function observeExistingGithubPrByBranch(opts: {
       return { state: "unavailable", reason: "GitHub branch lookup returned a non-array payload" };
     }
     if (parsed.length === 0) return { state: "not_found" };
+    if (parsed.some((record) => !matchesGithubFork(record, opts.identity)))
+      return {
+        state: "unavailable",
+        reason: "GitHub branch lookup does not confirm the fork repositories",
+      };
     const observedRecords = parsed
       .map((record) => normalizeObservedGithubPr(record))
       .filter((record): record is ObservedGithubPr => record !== null);
@@ -318,6 +336,7 @@ export async function observeExistingGithubPrByBranch(opts: {
       return await observeGithubPrByNumberInRepo({
         gitRoot: opts.gitRoot,
         repo,
+        identity: opts.identity,
         hostname: opts.identity?.hostname,
         prNumber: observed.prNumber,
         branch: opts.branch,
@@ -403,7 +422,7 @@ export async function tryLookupExistingGithubPrByBranchPrefix(opts: {
     if (!Array.isArray(parsed) || parsed.length === 0) return null;
     for (const record of parsed) {
       const headRef = record.head && "ref" in record.head ? String(record.head.ref ?? "") : "";
-      if (!headRef.startsWith(branchPrefix)) continue;
+      if (!headRef.startsWith(branchPrefix) || !matchesGithubFork(record, opts.identity)) continue;
       const observed = normalizeObservedGithubPr(record);
       if (observed?.status === "OPEN" || observed?.status === "MERGED") return observed;
     }
@@ -546,7 +565,10 @@ export async function tryCreateGithubPr(opts: {
       });
       stdout = result.stdout;
     }
-    const observed = normalizeObservedGithubPr(JSON.parse(stdout) as GithubPullLookupRecord);
+    const record = JSON.parse(stdout) as GithubPullLookupRecord;
+    const observed = matchesGithubFork(record, opts.identity)
+      ? normalizeObservedGithubPr(record)
+      : null;
     return observed
       ? { observed, stagedReason: null, artifactState: null }
       : {

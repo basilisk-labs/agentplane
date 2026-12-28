@@ -1,7 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { execFileAsync } from "@agentplaneorg/core/process";
 import { gitRefreshBranchTrackingRef } from "@agentplaneorg/core/git";
 import { gitBranchUpstream, gitCurrentBranch } from "../shared/git-ops.js";
-import { parseGitRemoteUrl } from "./internal/git-host-identity.js";
+import { parseGitRemoteUrl, resolveGitHostIdentity } from "./internal/git-host-identity.js";
 import { ghEnv } from "./internal/gh-api.js";
 import type { ReviewedGitPublication } from "./internal/auto-commit.js";
 
@@ -34,7 +35,8 @@ export async function pushTaskBranchUpstreamIfConfigured(opts: {
   if (!GIT_OBJECT_ID_PATTERN.test(localHead)) throw new Error("Invalid publication source");
   const upstream = await gitBranchUpstream(opts.gitRoot, branch).then((result) => result?.trim());
   const slash = upstream?.indexOf("/") ?? -1;
-  const remote = upstream && slash > 0 ? upstream.slice(0, slash) : "origin";
+  const remote =
+    upstream && slash > 0 ? upstream.slice(0, slash) : (reviewed?.provider?.remote ?? "origin");
   if (upstream && upstream.slice(slash + 1) !== branch)
     throw new Error("Publication upstream differs");
   try {
@@ -74,9 +76,34 @@ export async function pushTaskBranchUpstreamIfConfigured(opts: {
     const push = pushUrls[0];
     const a = parseGitRemoteUrl(fetch);
     const b = parseGitRemoteUrl(push);
-    if (fetch !== push && !(a?.hostname === b?.hostname && a?.project === b?.project && a && b))
+    const provider = reviewed?.provider;
+    const fork = provider && provider.source_project !== provider.target_project;
+    if (fork) {
+      if (
+        provider.schema_version !== 1 ||
+        !provider.kind ||
+        provider.remote !== remote ||
+        !a ||
+        !b ||
+        provider.hostname !== a.hostname ||
+        provider.hostname !== b.hostname ||
+        provider.target_project !== a.project ||
+        provider.source_project !== b.project
+      )
+        throw new Error("Publication repositories differ");
+      const live = await resolveGitHostIdentity({
+        gitRoot: opts.gitRoot,
+        branch,
+        recorded: provider,
+      });
+      if (live.sourceUrl !== push || live.targetUrl !== fetch)
+        throw new Error("Publication identity changed");
+    } else if (
+      fetch !== push &&
+      !(a?.hostname === b?.hostname && a?.project === b?.project && a && b)
+    )
       throw new Error("Publication repositories differ");
-    return { fetch, push };
+    return { fetch, push, fork };
   };
   const observed = await identity();
   const ref = `refs/heads/${branch}`;
@@ -119,11 +146,15 @@ export async function pushTaskBranchUpstreamIfConfigured(opts: {
     if ((await observe()) !== before) throw new Error("Publication remote changed");
     await assertSource();
     try {
+      // Git can update the fetch remote's tracking refs even on a URL push.
+      // Give a fork its own command-local remote without a fetch refspec.
+      const forkRemote = observed.fork ? `ap-fork-${randomUUID()}` : null;
       await run([
+        ...(forkRemote ? ["-c", `remote.${forkRemote}.url=${target.push}`] : []),
         "push",
         "--no-follow-tags",
         "--recurse-submodules=no",
-        target.push,
+        forkRemote ?? target.push,
         `${target.head}:${target.ref}`,
       ]);
     } catch (error) {
@@ -134,6 +165,7 @@ export async function pushTaskBranchUpstreamIfConfigured(opts: {
   }
   await assertSource();
   if ((await observe()) !== localHead) throw new Error("Publication remote proof differs");
+  if (observed.fork) return true;
   await run(["config", `branch.${branch}.remote`, remote]);
   await run(["config", `branch.${branch}.merge`, ref]);
   await gitRefreshBranchTrackingRef(opts.gitRoot, branch);

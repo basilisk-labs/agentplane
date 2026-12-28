@@ -1,3 +1,4 @@
+import { readPublicationHead } from "../head-publication.js";
 import { readStableRegularTextNoFollow } from "../../../shared/stable-file.js";
 import type { GitHostIdentity, RecordedGitHostIdentity } from "./git-host-identity.js";
 import { createHash } from "node:crypto";
@@ -156,6 +157,7 @@ export type ReviewedGitPublication = Readonly<{
   ref: string;
   fetch: string;
   push: string;
+  provider?: Readonly<RecordedGitHostIdentity>;
 }>;
 
 export async function preparePrPublication(opts: {
@@ -191,7 +193,15 @@ export async function preparePrPublication(opts: {
   }
   const fetchUrl = await line(["remote", "get-url", "--all", remote]);
   const target = await line(["remote", "get-url", "--push", "--all", remote]);
-  const reviewed = Object.freeze({ head, ref, fetch: fetchUrl, push: target });
+  const provider =
+    opts.previous?.provider ?? (opts.provider ? Object.freeze({ ...opts.provider }) : undefined);
+  const reviewed = Object.freeze({
+    head,
+    ref,
+    fetch: fetchUrl,
+    push: target,
+    ...(provider ? { provider } : {}),
+  });
   if (
     opts.previous &&
     (opts.previous.ref !== ref || opts.previous.fetch !== fetchUrl || opts.previous.push !== target)
@@ -251,13 +261,7 @@ export async function preparePrPublication(opts: {
       }
     : null;
   const binding = await local();
-  const observe = async () => {
-    const output = await raw(["ls-remote", "--heads", target, ref]);
-    if (!output) return null;
-    const match = /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\t([^\n]+)\n$/.exec(output);
-    if (match?.[2] !== ref) throw new Error("Ambiguous remote publication head");
-    return match[1];
-  };
+  const observe = () => readPublicationHead(opts.gitRoot, target, ref);
   const before = await observe();
   const check: PrPublicationCheck = async (published, payload) => {
     if (
@@ -268,12 +272,12 @@ export async function preparePrPublication(opts: {
       throw new Error("Publication provider branch changed");
     if (
       payload &&
-      opts.provider &&
-      (payload.identity.provider !== opts.provider.kind ||
-        payload.identity.hostname !== opts.provider.hostname ||
-        payload.identity.targetProject !== opts.provider.target_project ||
-        payload.identity.sourceProject !== opts.provider.source_project ||
-        payload.identity.remote !== opts.provider.remote)
+      provider &&
+      (payload.identity.provider !== provider.kind ||
+        payload.identity.hostname !== provider.hostname ||
+        payload.identity.targetProject !== provider.target_project ||
+        payload.identity.sourceProject !== provider.source_project ||
+        payload.identity.remote !== provider.remote)
     )
       throw new Error("Publication provider destination changed");
     if (
@@ -282,7 +286,12 @@ export async function preparePrPublication(opts: {
       (preparedArtifacts.title !== `${payload.title}\n` || preparedArtifacts.body !== payload.body)
     )
       throw new Error("Publication provider payload changed");
-    if (payload && (payload.identity.remote !== remote || payload.identity.sourceUrl !== target))
+    if (
+      payload &&
+      (payload.identity.remote !== remote ||
+        payload.identity.sourceUrl !== target ||
+        payload.identity.targetUrl !== fetchUrl)
+    )
       throw new Error("Publication destination changed");
     if (
       (await local()) !== binding ||

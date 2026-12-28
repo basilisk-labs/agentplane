@@ -440,7 +440,11 @@ export async function resolvePrFlowStatus(opts: {
     localHeadSha: adoption ? null : branchHeadSha,
     providerObservation:
       providerObservation.state === "found"
-        ? { state: "found", headSha: providerObservation.pr.headSha }
+        ? {
+            state: "found",
+            headSha: providerObservation.pr.headSha,
+            identity: providerObservation.pr.identity,
+          }
         : providerObservation,
   });
   const baseBranch =
