@@ -1,3 +1,8 @@
+import {
+  renderKernelExchangePacket,
+  resolveKernelResultSchema,
+  retainedJson,
+} from "./kernel-exchange-issuance.js";
 import { verifyRetainedBaseline } from "./kernel-repository-baseline.js";
 import { scopeReplanInputs } from "./kernel-scope-replan-inputs.js";
 import {
@@ -13,20 +18,14 @@ import { CliError } from "../../shared/errors.js";
 import { renderCliArgv } from "../shared/workflow-operation-projection.js";
 import { kernelRecoveryInputs } from "./kernel-recovery-evidence.js";
 import {
-  putEvaluatorEvidenceObject,
-  readEvaluatorEvidenceObject,
-} from "../evaluator/evaluator-evidence-store.js";
-import {
   buildWorkOrderContextManifest,
   WORK_ORDER_CONTEXT_FILENAME,
-  workOrderContextManifestDigest,
 } from "../../runner/context/work-order-context.js";
 import type { KernelValidationEvidence } from "./kernel-inspection.js";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import {
   AGENT_WORK_ORDER_V2_ZOD_SCHEMA,
-  renderAgentSemanticResultSchemaJson,
   AGENT_SEMANTIC_RESULT_ZOD_SCHEMA,
   type AgentWorkOrderV2,
 } from "@agentplaneorg/core/schemas";
@@ -281,10 +280,6 @@ export function isKernelScopeExpansionRecovery(
   );
 }
 
-async function retainedJson(source: string, name: string): Promise<unknown> {
-  return JSON.parse(await readStableRegularTextNoFollow(path.join(source, name), name));
-}
-
 /** A retained native stop/failure binds this exemption to the first attempt of the new definition. */
 async function approvedAmendmentInputs(
   order: AgentWorkOrderV2,
@@ -482,59 +477,14 @@ export async function issueKernelExchange(
     });
   }
   await writeKernelArtifact(directory, "work-order.json", order);
-  const qualityRoot = path.join(
-    ctx.resolvedProject.gitRoot,
-    ctx.config.paths.workflow_dir,
-    order.task.id,
-    "quality",
-  );
-  let resultSchemaRef = "result-schema.json";
-  try {
-    // Historical exchange files retain their original paths and bytes.
-    await readStableRegularTextNoFollow(
-      path.join(directory, resultSchemaRef),
-      "canonical result schema",
-    );
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    let stored: unknown;
-    try {
-      stored = await retainedJson(directory, "result-schema-object.json");
-    } catch (missing) {
-      if ((missing as NodeJS.ErrnoException).code !== "ENOENT") throw missing;
-      stored = await putEvaluatorEvidenceObject({
-        gitRoot: ctx.resolvedProject.gitRoot,
-        taskQualityRoot: qualityRoot,
-        logicalName: "canonical-result-schema",
-        kind: "result_schema",
-        extension: ".json",
-        mediaType: "application/schema+json",
-        contents: renderAgentSemanticResultSchemaJson(
-          resultFormat
-            ? {
-                role: order.role,
-                phase: order.canonical_binding?.phase,
-              }
-            : undefined,
-        ),
-      });
-      // Publish the descriptor after its object. Interrupted publication reuses verified bytes.
-      await writeKernelArtifact(directory, "result-schema-object.json", stored);
-    }
-    const { artifact } = await readEvaluatorEvidenceObject({
-      gitRoot: ctx.resolvedProject.gitRoot,
-      objectRoot: path
-        .relative(ctx.resolvedProject.gitRoot, path.join(qualityRoot, "objects"))
-        .replaceAll("\\", "/"),
-      artifact: stored,
-    });
-    if (artifact.kind !== "result_schema" || artifact.logical_name !== "canonical-result-schema")
-      throw new Error("Canonical schema descriptor has an invalid identity");
-    resultSchemaRef = path.relative(
-      directory,
-      path.join(ctx.resolvedProject.gitRoot, artifact.path),
-    );
-  }
+  const resultSchema = await resolveKernelResultSchema({
+    ctx,
+    order,
+    directory,
+    transport,
+    resultFormat,
+    writeArtifact: writeKernelArtifact,
+  });
   const manifest = buildWorkOrderContextManifest(order, path.join(directory, "work-order.json"));
   await writeKernelArtifact(directory, WORK_ORDER_CONTEXT_FILENAME, manifest);
   if (order.canonical_binding?.phase === "implementation") {
@@ -542,49 +492,12 @@ export async function issueKernelExchange(
     if (!(await verifyRetainedBaseline(ctx, directory, baseline)))
       await writeKernelArtifact(directory, "repository-baseline.json", baseline);
   }
-  return {
-    context_manifest: {
-      ref: path.join(directory, WORK_ORDER_CONTEXT_FILENAME),
-      digest: workOrderContextManifestDigest(manifest),
-      blocks: manifest.blocks.length,
-      required: manifest.blocks.filter((block) => block.required).length,
-    },
-    schema_version: 1,
-    task_id: order.task.id,
-    transition_id: `tr_${order.work_order_id.slice(7, 39)}`,
-    state_fingerprint: order.state_fingerprint.digest,
-    action: {
-      kind: "agent_episode",
-      instruction:
-        "Read the complete context manifest and resolve every required block before semantic work. Validate digests against the referenced WorkOrder. Reload required blocks after context loss. Load optional blocks on demand. Perform this canonical WorkOrder and return its typed semantic result.",
-    },
-    stop: { reason: "semantic_boundary", resume: "request_fresh_packet" },
-    authority: {
-      role: order.role,
-      mutation: order.authority.writable_roots.length > 0 ? "scoped_write" : "read_only",
-      network: order.authority.network,
-      required: false,
-      reference:
-        order.canonical_binding && order.canonical_binding.phase !== "planning"
-          ? order.canonical_binding.authority_digest
-          : null,
-    },
-    exchange: {
-      ...(resultFormat ? { result_format: resultFormat } : {}),
-      directory,
-      work_order_ref: "work-order.json",
-      result_schema_ref: resultSchemaRef,
-      result_ref: "result.json",
-      result_path: path.join(directory, "result.json"),
-      resume_argv: [
-        "agentplane",
-        "task",
-        "advance",
-        order.task.id,
-        "--result",
-        path.join(directory, "result.json"),
-        "--agent-json",
-      ],
-    },
-  };
+  return renderKernelExchangePacket({
+    checkout: ctx.resolvedProject.gitRoot,
+    order,
+    directory,
+    manifest,
+    resultFormat,
+    resultSchema,
+  });
 }
