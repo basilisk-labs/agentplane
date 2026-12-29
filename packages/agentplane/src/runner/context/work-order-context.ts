@@ -142,6 +142,20 @@ export function resolveWorkOrderContextBlocks(opts: {
     });
 }
 
+/** The caller supplies both expected values from trusted issuance. */
+export function prepareWorkOrderContext(opts: {
+  order: AgentWorkOrderV2;
+  manifest: WorkOrderContextManifest;
+  expected_manifest_digest: string;
+  expected_source_ref: string;
+}) {
+  if (workOrderContextManifestDigest(opts.manifest) !== opts.expected_manifest_digest)
+    throw new Error("WorkOrder context manifest digest does not match trusted issuance");
+  if (opts.manifest.source_ref !== opts.expected_source_ref)
+    throw new Error("WorkOrder context manifest source reference does not match trusted issuance");
+  return resolveWorkOrderContextBlocks({ order: opts.order, manifest: opts.manifest });
+}
+
 /** A live transport must acknowledge delivery before retaining blocks across work orders. */
 export function workOrderContextBoundaryDigest(order: AgentWorkOrderV2): string {
   return digest({

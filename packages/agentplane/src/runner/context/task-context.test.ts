@@ -1,8 +1,10 @@
 import { buildAgentWorkOrderV2ValidFixture } from "@agentplaneorg/core/schemas";
 import {
   buildWorkOrderContextManifest,
+  prepareWorkOrderContext,
   resolveWorkOrderContextBlocks,
   workOrderContextBoundaryDigest,
+  workOrderContextManifestDigest,
 } from "./work-order-context.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -421,6 +423,80 @@ describe("assembleRunnerTaskContext", () => {
     expect(verificationSection).toMatchObject({ name: "Verification", required: false });
     expect(verificationSection?.text).toContain("Formal lifecycle record");
     expect(assembled.task.compaction.sections.truncated).toBe(true);
+  });
+});
+
+describe("trusted WorkOrder context delivery", () => {
+  const sourceRef = "/run/work-order.json";
+
+  it("resolves all required blocks in manifest order on each fresh delivery", () => {
+    const order = buildAgentWorkOrderV2ValidFixture("trusted-context-delivery");
+    order.required_inputs.push(
+      { id: "history", kind: "source_artifact", description: "Optional history", required: false },
+      { id: "baseline", kind: "source_artifact", description: "Required baseline", required: true },
+    );
+    const manifest = buildWorkOrderContextManifest(order, sourceRef);
+    const input = {
+      order,
+      manifest,
+      expected_manifest_digest: workOrderContextManifestDigest(manifest),
+      expected_source_ref: sourceRef,
+    };
+    const blocks = prepareWorkOrderContext(input);
+    expect(blocks.map(({ id }) => id)).toEqual(
+      manifest.blocks.filter(({ required }) => required).map(({ id }) => id),
+    );
+    expect(blocks.find(({ id }) => id === "input:baseline")?.content).toEqual(
+      order.required_inputs.at(-1),
+    );
+    expect(blocks.some(({ id }) => id === "input:history")).toBe(false);
+    expect(prepareWorkOrderContext(input)).toEqual(blocks);
+  });
+
+  it("rejects a rebuilt manifest for a changed WorkOrder under the issued digest", () => {
+    const order = buildAgentWorkOrderV2ValidFixture("trusted-context-digest");
+    const issued = buildWorkOrderContextManifest(order, sourceRef);
+    const changed = { ...order, task: { ...order.task, objective: "Changed objective" } };
+    const manifest = buildWorkOrderContextManifest(changed, sourceRef);
+    expect(() =>
+      prepareWorkOrderContext({
+        order: changed,
+        manifest,
+        expected_manifest_digest: workOrderContextManifestDigest(issued),
+        expected_source_ref: sourceRef,
+      }),
+    ).toThrow(/digest does not match trusted issuance/u);
+  });
+
+  it("rejects a relocated manifest even if its digest matches", () => {
+    const order = buildAgentWorkOrderV2ValidFixture("trusted-context-source");
+    const manifest = buildWorkOrderContextManifest(order, "/other/work-order.json");
+    expect(() =>
+      prepareWorkOrderContext({
+        order,
+        manifest,
+        expected_manifest_digest: workOrderContextManifestDigest(manifest),
+        expected_source_ref: sourceRef,
+      }),
+    ).toThrow(/source reference does not match trusted issuance/u);
+  });
+
+  it("rejects duplicate and missing required blocks even if both pins match", () => {
+    const order = buildAgentWorkOrderV2ValidFixture("trusted-context-required");
+    const issued = buildWorkOrderContextManifest(order, sourceRef);
+    const objective = issued.blocks.find(({ id }) => id === "objective")!;
+    const withoutObjective = issued.blocks.filter(({ id }) => id !== "objective");
+    for (const blocks of [[objective, ...issued.blocks], withoutObjective]) {
+      const manifest = { ...issued, blocks };
+      expect(() =>
+        prepareWorkOrderContext({
+          order,
+          manifest,
+          expected_manifest_digest: workOrderContextManifestDigest(manifest),
+          expected_source_ref: sourceRef,
+        }),
+      ).toThrow(/incomplete or stale/u);
+    }
   });
 });
 
