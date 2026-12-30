@@ -1,3 +1,4 @@
+import path from "node:path";
 import { taskKernel as k } from "@agentplaneorg/core/tasks";
 import type { AgentWorkOrderV2 } from "@agentplaneorg/core/schemas";
 import type { KernelRecord } from "../../adapters/task-backend/kernel-record.js";
@@ -5,19 +6,35 @@ import {
   authenticReworkEvent,
   findReworkLineage,
   historicalAmendment,
+  retainedIssuanceAuthority,
   historicalAmendmentWithFailedCheck,
 } from "./kernel-rework-lineage.js";
 
-function authenticatedPlanApproval(record: KernelRecord, plan: k.PlanRecord) {
+function authenticatedPlanApproval(
+  record: KernelRecord,
+  plan: k.PlanRecord,
+  allowRepositoryPolicy = false,
+) {
   const matches: k.DomainEvent[] = [];
   for (const entry of record.aggregate.authority_lineage ?? []) {
     const parent = entry.authority;
+    const repositoryPolicy =
+      allowRepositoryPolicy &&
+      entry.approval_mode === "repository_policy" &&
+      parent.provenance.kind === "SYSTEM" &&
+      parent.provenance.actor_id === "agentplane:kernel-controller" &&
+      parent.provenance.parent_authority_digest === null &&
+      parent.work_item_id === null;
     if (
       entry.observation !== null ||
       entry.approval_mode === null ||
       parent.plan_digest !== plan.digest ||
       parent.plan_revision !== plan.revision ||
-      parent.provenance.kind !== "USER" ||
+      (allowRepositoryPolicy && entry.approval_mode === "repository_policy"
+        ? !repositoryPolicy
+        : parent.provenance.kind !== "USER" ||
+          (allowRepositoryPolicy &&
+            !/^USER(?::[A-Za-z0-9._@-]+)?$/u.test(parent.provenance.actor_id))) ||
       parent.provenance.actor_id !== plan.approval_actor_id ||
       parent.provenance.evidence_digest !== plan.approval_evidence_digest
     )
@@ -228,4 +245,162 @@ export async function authenticNativePlanCorrection(
     previousPlan = plan;
   }
   return true;
+}
+
+// A nonmaterial amendment inherits the approval. Its command carries no authority delta.
+export function authenticatedNarrowing(
+  record: KernelRecord,
+  prior: AgentWorkOrderV2,
+  order: AgentWorkOrderV2,
+  resumeId: string,
+  stopRevision: number,
+) {
+  const aggregate = record.aggregate;
+  const current = aggregate.current_plan;
+  const source = aggregate.plan_history.at(-1);
+  const old = prior.canonical_binding;
+  const binding = order.canonical_binding;
+  const child = aggregate.authority_lineage?.at(-1);
+  const parent = aggregate.authority_lineage?.at(-2)?.authority;
+  if (
+    source?.work_items.length !== 1 ||
+    current?.state !== "APPROVED" ||
+    source.state !== "SUPERSEDED" ||
+    old?.phase !== "implementation" ||
+    binding?.phase !== "implementation" ||
+    parent?.work_item_id !== null ||
+    child?.observation?.kind !== "plan_amendment" ||
+    child.observation.added_scope_roots?.length ||
+    child.authority.work_item_id !== null ||
+    parent.plan_digest !== source.digest ||
+    child.authority.plan_digest !== current.digest ||
+    current.revision !== source.revision + 1 ||
+    old.plan_digest !== source.digest ||
+    !authenticatedPlanApproval(record, source, true) ||
+    current.approval_actor_id !== source.approval_actor_id ||
+    !source.approval_evidence_digest ||
+    current.approval_evidence_digest !== source.approval_evidence_digest ||
+    aggregate.state !== "ACTIVE" ||
+    aggregate.effects.some((e) => ["PREPARED", "PENDING", "IN_DOUBT"].includes(e.state)) ||
+    order.task.revision !== aggregate.revision ||
+    order.task.work_item_id !== binding.work_item_id ||
+    prior.task.revision !== stopRevision - 1 ||
+    prior.task.work_item_id !== old.work_item_id ||
+    !retainedIssuanceAuthority(record, prior) ||
+    !retainedIssuanceAuthority(record, order) ||
+    old.authority_digest === parent.digest ||
+    prior.state_fingerprint.worktree !== order.state_fingerprint.worktree ||
+    binding.authority_digest === child.authority.digest
+  )
+    return false;
+  const id = binding.work_item_id;
+  const runtime = aggregate.work_items[id];
+  const before = source.work_items.find((item) => item.id === id);
+  const after = current.work_items.find((item) => item.id === id);
+  if (
+    !before ||
+    !after ||
+    runtime?.state !== "EXECUTING" ||
+    runtime.attempt !== binding.attempt ||
+    !runtime.claim_id ||
+    runtime.claim_id !== binding.claim_id ||
+    runtime.claim_id === old.claim_id ||
+    runtime.result_digest !== null ||
+    runtime.validation !== null ||
+    runtime.output_manifests.length > 0 ||
+    k.workItemResourceConflicts(runtime, Object.values(aggregate.work_items)).length > 0 ||
+    k.kernelDigest(runtime.definition) !== k.kernelDigest(after)
+  )
+    return false;
+  const contract = record.documents?.contracts[binding.contract_digest];
+  if (!contract || k.kernelDigest(contract) !== binding.contract_digest) return false;
+  const criteria = contract.acceptance_criteria.map((description, index) => ({
+    id: `criterion-${index + 1}`,
+    description,
+    required: true,
+  }));
+  const prev = before.execution_requirements;
+  const next = after.execution_requirements;
+  for (const [issued, requirements] of [
+    [prior, prev],
+    [order, next],
+  ] as const) {
+    const roots = requirements.scope_roots.map((root) =>
+      path.resolve(order.state_fingerprint.worktree, root),
+    );
+    if (
+      issued.role !== contract.role ||
+      issued.task.objective !== contract.objective ||
+      k.kernelDigest(issued.task.acceptance_criteria) !== k.kernelDigest(criteria) ||
+      k.kernelDigest(issued.authority.writable_roots) !== k.kernelDigest(roots) ||
+      issued.authority.external_side_effects.length > 0 ||
+      (issued.authority.network !== "deny" &&
+        !requirements.external_effects.includes("network_read"))
+    )
+      return false;
+  }
+  if (
+    next.scope_roots.length === 0 ||
+    !k.executionRequirementsAreSubset(prev, next) ||
+    k.executionRequirementsAreSubset(next, prev)
+  )
+    return false;
+  const expected = [
+    { ...before, execution_requirements: { ...prev, scope_roots: next.scope_roots } },
+  ];
+  if (
+    k.kernelDigest(expected) !== k.kernelDigest(current.work_items) ||
+    [source, current].some(
+      (plan) =>
+        plan.digest !== k.kernelDigest({ revision: plan.revision, work_items: plan.work_items }),
+    )
+  )
+    return false;
+
+  const tail = record.events.filter((e) => e.task_revision > stopRevision);
+  const [resume, amend, continued, claim, begin] = tail;
+  if (
+    !resume ||
+    !amend ||
+    !continued ||
+    !claim ||
+    !begin ||
+    tail.length !== 5 ||
+    begin.task_revision !== aggregate.revision ||
+    tail.some((e, i) => e.task_revision !== stopRevision + i + 1) ||
+    resume.mutation_id !== resumeId
+  )
+    return false;
+  const fingerprint = parent.repository_fingerprint;
+  const base = { task_id: aggregate.id, expected_state_fingerprint: fingerprint };
+  function transition(
+    event: k.DomainEvent,
+    action: "resume" | "claim" | "begin",
+    claim_id: string,
+  ) {
+    return (
+      event.kind === "work_item_transitioned" &&
+      authenticReworkEvent(record, event, {
+        ...base,
+        kind: "transition_work_item",
+        action,
+        work_item_id: id,
+        claim_id,
+        expected_task_revision: event.task_revision - 1,
+      })
+    );
+  }
+  return (
+    transition(resume, "resume", old.claim_id) &&
+    !!historicalAmendment(record, current, amend, fingerprint, undefined, null) &&
+    continued.kind === "authority_continued" &&
+    authenticReworkEvent(record, continued, {
+      ...base,
+      kind: "continue_authority",
+      expected_task_revision: amend.task_revision,
+      record: child,
+    }) &&
+    transition(claim, "claim", binding.claim_id) &&
+    transition(begin, "begin", binding.claim_id)
+  );
 }

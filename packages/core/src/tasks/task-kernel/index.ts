@@ -2,6 +2,7 @@ export { EFFECT_STATES, KERNEL_REJECTION_CODES, TASK_STATES, WORK_ITEM_STATES } 
 export {
   authorityBindsCurrentState,
   compareExecutionAuthority,
+  executionRequirementsAreSubset,
   PROJECTION_SOURCES,
   projectionCannotAuthorize,
   validateWorkItemDefinitions,

@@ -16,6 +16,7 @@ import { readStableRegularTextNoFollow } from "../../shared/stable-file.js";
 import { authenticReworkEvent } from "./kernel-rework-lineage.js";
 import {
   authenticNativePlanCorrection,
+  authenticatedNarrowing,
   unchangedApprovedPlanHistory,
 } from "./kernel-recovery-lineage.js";
 
@@ -466,14 +467,6 @@ export async function kernelRecoveryInputs(
     if (
       stop.binding.work_item_id !== binding.work_item_id ||
       stop.binding.repository_identity !== binding.repository_identity ||
-      !semanticStopPlanMatches(
-        record,
-        stop.binding,
-        receipt.semantic_stop.work_order_id,
-        k.kernelDigest(stop.result),
-        true,
-        stop.result_authentication === "native_stop_receipt",
-      ) ||
       stop.binding.contract_digest !== binding.contract_digest ||
       k.kernelDigest(stop.result) !== receipt.semantic_stop.result_digest ||
       (receipt.semantic_stop.result_authentication !== undefined &&
@@ -483,6 +476,38 @@ export async function kernelRecoveryInputs(
       mutation.after_revision >= order.task.revision
     )
       throw new Error("Operator recovery does not bind the preceding semantic attempt");
+    if (
+      !semanticStopPlanMatches(
+        record,
+        stop.binding,
+        receipt.semantic_stop.work_order_id,
+        k.kernelDigest(stop.result),
+        true,
+        stop.result_authentication === "native_stop_receipt",
+      )
+    ) {
+      if (
+        stop.result_authentication !== "native_stop_receipt" ||
+        stop.binding.plan_revision + 1 !== binding.plan_revision
+      )
+        throw new Error("Operator recovery does not bind the preceding semantic attempt");
+      const prior = AGENT_WORK_ORDER_V2_ZOD_SCHEMA.parse(
+        JSON.parse(
+          await readStableRegularTextNoFollow(
+            path.join(path.dirname(stop.resultPath), "work-order.json"),
+            "preceding WorkOrder",
+          ),
+        ),
+      );
+      if (
+        prior.work_order_id !== receipt.semantic_stop.work_order_id ||
+        k.kernelDigest(prior.canonical_binding) !== k.kernelDigest(stop.binding) ||
+        !authenticatedNarrowing(record, prior, order, id, stop.mutation.after_revision)
+      )
+        throw new Error("Operator recovery does not bind the preceding semantic attempt");
+      // The stop binds the issuance, not every field of the retained WorkOrder.
+      // Only expose the result and resolution with their original receipt digests.
+    }
     return [
       {
         id: `semantic-stop:${receipt.semantic_stop.work_order_id}`,

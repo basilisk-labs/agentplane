@@ -96,6 +96,7 @@ export function historicalAmendment(
     k.TaskCommand,
     { kind: "amend_plan" }
   >["required_check_correction"],
+  authorityDelta = plan.approval_evidence_digest,
 ): k.TaskCommand | null {
   const plans = [
     ...record.aggregate.plan_history,
@@ -121,7 +122,7 @@ export function historicalAmendment(
     plan_digest: source.digest,
     amended_plan: amended,
     amendment_digest: k.kernelDigest(amended),
-    authority_delta_digest: plan.approval_evidence_digest,
+    authority_delta_digest: authorityDelta,
     work_contracts: contracts,
     ...(requiredCheckCorrection ? { required_check_correction: requiredCheckCorrection } : {}),
   };
