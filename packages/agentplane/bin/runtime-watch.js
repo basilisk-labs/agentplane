@@ -86,15 +86,25 @@ export async function collectWatchedRuntimeSnapshot(packageDir, watchedPaths) {
 
   const uniqueAbsoluteFiles = [...new Set(absoluteFiles)].toSorted((a, b) => a.localeCompare(b));
   const files = [];
-  for (const absolutePath of uniqueAbsoluteFiles) {
-    const relativePath = normalizePath(path.relative(packageDir, absolutePath));
-    if (!isRuntimeRelevantWatchedFile(relativePath)) continue;
-    const content = await readFile(absolutePath);
-    files.push({
-      path: relativePath,
-      sha256: fileHash(content),
-      size_bytes: content.byteLength,
-    });
+  // Bound open files and keep snapshot order independent of read completion order.
+  const batchSize = 8;
+  for (let i = 0; i < uniqueAbsoluteFiles.length; i += batchSize) {
+    const batch = uniqueAbsoluteFiles.slice(i, i + batchSize);
+    const entries = await Promise.all(
+      batch.map(async (absolutePath) => {
+        const relativePath = normalizePath(path.relative(packageDir, absolutePath));
+        if (!isRuntimeRelevantWatchedFile(relativePath)) return null;
+        const content = await readFile(absolutePath);
+        return {
+          path: relativePath,
+          sha256: fileHash(content),
+          size_bytes: content.byteLength,
+        };
+      }),
+    );
+    for (const entry of entries) {
+      if (entry) files.push(entry);
+    }
   }
 
   return {

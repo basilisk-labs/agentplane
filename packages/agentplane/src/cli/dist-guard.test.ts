@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -343,4 +343,56 @@ describe("dist-guard", () => {
       expect(result.changedPaths).toEqual([]);
     },
   );
+});
+
+describe("runtime snapshot byte comparisons", () => {
+  it("reports normalized edits even when another dirty file matches the build", async () => {
+    const { repoRoot, packageRoot } = await setupPackageRepo();
+    await copyFile(path.resolve(".gitattributes"), path.join(repoRoot, ".gitattributes"));
+    const src = path.join(packageRoot, "src");
+    await writeFile(path.join(src, "index.ts"), "dirty\n");
+    await writeFile(path.join(packageRoot, "package.json"), JSON.stringify({ name: "agentplane" }));
+    await execFileAsync(process.execPath, [
+      path.resolve("scripts/manifest.mjs"),
+      "build",
+      packageRoot,
+    ]);
+    await writeFile(path.join(src, "cli.ts"), "export const cli = 1;\r\n");
+    const check = () => readBuildFreshness(packageRoot, { watchedPaths: ["src"] });
+    expect(await check()).toEqual({
+      ok: false,
+      reason: "watched_runtime_snapshot_changed",
+      changedPaths: ["src/cli.ts"],
+    });
+    await writeFile(path.join(src, "other.ts"), "added\n");
+    expect(await check()).toMatchObject({
+      ok: false,
+      changedPaths: ["src/cli.ts", "src/other.ts"],
+    });
+  });
+
+  it("compares all files across batches including removed and ignored sources", async () => {
+    const { packageRoot } = await setupPackageRepo();
+    const src = path.join(packageRoot, "src");
+    await writeFile(path.join(packageRoot, ".gitignore"), "src/ignored.ts\n");
+    for (let i = 0; i < 20; i++) await writeFile(path.join(src, `part-${i}.ts`), "same");
+    await writeFile(path.join(src, "index.ts"), "dirty");
+    await rewriteManifestWithSnapshot(packageRoot, ["src"]);
+    await writeFile(path.join(src, "index.ts"), "export const index = 1;\n");
+    await rm(path.join(src, "part-10.ts"));
+    await rm(path.join(src, "cli.ts"));
+    await writeFile(path.join(src, "part-9.ts"), "edit");
+    await writeFile(path.join(src, "ignored.ts"), "ignored");
+    await writeFile(path.join(src, "noise.test.ts"), "noise");
+    expect(await readBuildFreshness(packageRoot, { watchedPaths: ["src"] })).toMatchObject({
+      ok: false,
+      changedPaths: [
+        "src/cli.ts",
+        "src/ignored.ts",
+        "src/index.ts",
+        "src/part-10.ts",
+        "src/part-9.ts",
+      ],
+    });
+  });
 });
